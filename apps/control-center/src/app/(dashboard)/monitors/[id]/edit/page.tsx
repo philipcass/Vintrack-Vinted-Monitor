@@ -1,5 +1,7 @@
 "use client";
 
+import { GuideHelpLink } from "@/components/guides/guide-help-link";
+
 import {
     OwnProxyUsageSummary,
     type OwnProxyUsage,
@@ -13,6 +15,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { SavedDiscordWebhookSelect } from "@/components/monitors/saved-discord-webhook-select";
 import { Label } from "@/components/ui/label";
 import { CategoryPicker } from "@/components/monitors/category-picker";
 import { BrandPicker } from "@/components/monitors/brand-picker";
@@ -127,6 +130,8 @@ export default function EditMonitorPage() {
     const monitorId = Number(params.id);
     const returnTo =
         searchParams.get("from") === "dashboard" ? "dashboard" : "detail";
+    const backHref =
+        returnTo === "dashboard" ? "/dashboard" : `/monitors/${monitorId}`;
 
     const [monitor, setMonitor] = useState<MonitorData | null>(null);
     const [selectedSizes, setSelectedSizes] = useState<string[]>([]);
@@ -476,13 +481,25 @@ export default function EditMonitorPage() {
     return (
         <div className="mx-auto max-w-4xl space-y-6">
             <div className="flex items-center gap-3">
-                <Link href={`/monitors/${monitorId}`}>
-                    <Button variant="outline" size="icon" className="h-8 w-8">
-                        <ArrowLeft className="h-4 w-4" />
-                    </Button>
-                </Link>
+                <Button
+                    asChild
+                    variant="outline"
+                    size="icon"
+                    className="h-8 w-8"
+                >
+                    <Link
+                        href={backHref}
+                        aria-label={
+                            returnTo === "dashboard"
+                                ? "Back to dashboard"
+                                : "Back to monitor"
+                        }
+                    >
+                        <ArrowLeft aria-hidden="true" className="h-4 w-4" />
+                    </Link>
+                </Button>
                 <div>
-                    <h1 className="text-2xl font-bold tracking-tight">
+                    <h1 className="text-2xl font-semibold tracking-tight">
                         Edit Monitor
                     </h1>
                     <p className="text-muted-foreground mt-0.5 text-sm">
@@ -1031,6 +1048,9 @@ export default function EditMonitorPage() {
                                     : "Not configured"
                             }
                         >
+                            <GuideHelpLink href="/guide/notifications#discord">
+                                Discord and Telegram setup guide
+                            </GuideHelpLink>
                             <div className="space-y-2">
                                 <Label
                                     htmlFor="discord_webhook"
@@ -1041,11 +1061,15 @@ export default function EditMonitorPage() {
                                         (optional)
                                     </span>
                                 </Label>
+                                <SavedDiscordWebhookSelect
+                                    value={webhookUrl}
+                                    onChange={setWebhookUrl}
+                                />
                                 <div className="flex gap-2">
                                     <Input
                                         name="discord_webhook"
                                         id="discord_webhook"
-                                        placeholder="https://discord.com/api/webhooks/..."
+                                        placeholder="https://discord.com/api/webhooks/"
                                         value={webhookUrl}
                                         onChange={(e) =>
                                             setWebhookUrl(e.target.value)
@@ -1273,21 +1297,13 @@ export default function EditMonitorPage() {
                             </Button>
 
                             <div className="flex flex-col gap-2 sm:flex-row">
-                                <Link
-                                    href={
-                                        returnTo === "dashboard"
-                                            ? "/dashboard"
-                                            : `/monitors/${monitorId}`
-                                    }
+                                <Button
+                                    asChild
+                                    variant="outline"
+                                    className="w-full sm:w-auto"
                                 >
-                                    <Button
-                                        type="button"
-                                        variant="outline"
-                                        className="w-full sm:w-auto"
-                                    >
-                                        Cancel
-                                    </Button>
-                                </Link>
+                                    <Link href={backHref}>Cancel</Link>
+                                </Button>
                                 <Button
                                     type="submit"
                                     className="w-full gap-1.5 sm:w-auto"

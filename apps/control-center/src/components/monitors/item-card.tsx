@@ -24,7 +24,7 @@ import Link from "next/link";
 import { useVintedAccount } from "@/components/account-provider";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
-import { openItemCheckout } from "@/lib/open-checkout";
+import { runItemCheckout } from "@/lib/open-checkout";
 import {
     Dialog,
     DialogContent,
@@ -90,7 +90,8 @@ function ItemCardComponent({
     showMonitor = false,
     onSellerBanned,
 }: ItemCardProps) {
-    const { linked, checkoutEnabled, likedIds, addLike, removeLike } = useVintedAccount();
+    const { linked, checkoutEnabled, likedIds, addLike, removeLike } =
+        useVintedAccount();
     const liked = likedIds.has(Number(item.id));
     const [liking, setLiking] = useState(false);
     const [msgOpen, setMsgOpen] = useState(false);
@@ -279,12 +280,14 @@ function ItemCardComponent({
         if (buying) return;
         setBuying(true);
         try {
-            const message = await openItemCheckout(
+            const result = await runItemCheckout(
                 item.monitor_id,
                 Number(item.id),
             );
-            toast.success(
-                message ||
+            // The toast colour follows the outcome: a stopped or failed
+            // checkout must not look like a completed purchase.
+            toast[result.tone](
+                result.message ||
                     "Vinted checkout opened. Review the details and confirm your purchase on Vinted.",
             );
         } catch (error) {
@@ -351,7 +354,7 @@ function ItemCardComponent({
                         <img
                             src={item.image_url}
                             alt={item.title || "Item"}
-                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.025]"
+                            className="h-full w-full object-cover"
                             loading="lazy"
                         />
                     </button>
@@ -385,13 +388,15 @@ function ItemCardComponent({
                             onClick={handleLike}
                             disabled={liking}
                             className={cn(
-                                "flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-white transition-colors",
+                                "ui-action flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-white transition-colors",
                                 liked
                                     ? "bg-red-500 text-white"
                                     : "hover:bg-white/15 hover:text-red-300",
                             )}
                             title={liked ? "Unlike" : "Like"}
                             aria-label={liked ? "Unlike item" : "Like item"}
+                            aria-pressed={liked}
+                            aria-busy={liking}
                         >
                             <Heart
                                 className={cn(
@@ -407,9 +412,14 @@ function ItemCardComponent({
                                 type="button"
                                 onClick={handleBuy}
                                 disabled={buying || !checkoutEnabled}
-                                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-white transition-colors hover:bg-white/15 hover:text-amber-300 disabled:cursor-not-allowed disabled:opacity-70"
-                                title={checkoutEnabled ? "Open Vinted checkout" : "Enable checkout in Account"}
-                                aria-label="Open Vinted checkout"
+                                className="ui-action flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-white transition-colors hover:bg-white/15 hover:text-amber-300 disabled:cursor-not-allowed disabled:opacity-70"
+                                title={
+                                    checkoutEnabled
+                                        ? "Buy now with your saved checkout settings"
+                                        : "Enable checkout in Account"
+                                }
+                                aria-label="Buy now"
+                                aria-busy={buying}
                             >
                                 {buying ? (
                                     <Loader2 className="h-4 w-4 animate-spin" />
@@ -424,7 +434,7 @@ function ItemCardComponent({
                                     e.preventDefault();
                                     setOfferOpen(true);
                                 }}
-                                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-white transition-colors hover:bg-white/15 hover:text-emerald-300"
+                                className="ui-action flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-white transition-colors hover:bg-white/15 hover:text-emerald-300"
                                 title="Make an offer"
                                 aria-label="Make an offer"
                             >
@@ -437,7 +447,7 @@ function ItemCardComponent({
                                     e.preventDefault();
                                     setMsgOpen(true);
                                 }}
-                                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-white transition-colors hover:bg-white/15 hover:text-sky-300"
+                                className="ui-action flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-white transition-colors hover:bg-white/15 hover:text-sky-300"
                                 title="Send message to seller"
                                 aria-label="Send message to seller"
                             >
@@ -454,9 +464,10 @@ function ItemCardComponent({
                                 setBanDialogOpen(true);
                             }}
                             disabled={banningSeller}
-                            className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-white transition-colors hover:bg-red-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-70"
+                            className="ui-action flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-white transition-colors hover:bg-red-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-70"
                             title="Ban seller"
                             aria-label="Ban seller"
+                            aria-busy={banningSeller}
                         >
                             {banningSeller ? (
                                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -477,7 +488,7 @@ function ItemCardComponent({
                         {item.title || "Untitled"}
                     </h3>
                     <div className="shrink-0 text-right">
-                        <p className="text-foreground text-base font-bold tabular-nums">
+                        <p className="text-foreground text-base font-semibold tabular-nums">
                             {item.price || "—"}
                         </p>
                         {hasDifferentTotalPrice && (
@@ -696,11 +707,11 @@ function ItemCardComponent({
                                     </div>
                                 </div>
                                 <div className="border-border/70 bg-muted/45 mb-4 flex items-center justify-between rounded-lg border p-2.5">
-                                    <span className="text-muted-foreground text-xs font-medium tracking-wider uppercase">
+                                    <span className="text-muted-foreground text-xs font-medium">
                                         Price
                                     </span>
                                     <div className="text-right">
-                                        <span className="text-foreground text-base font-bold">
+                                        <span className="text-foreground text-base font-semibold">
                                             €{item.price || "0.00"}
                                         </span>
                                         {hasDifferentTotalPrice && (
@@ -720,7 +731,7 @@ function ItemCardComponent({
                     <textarea
                         value={msgText}
                         onChange={(e) => setMsgText(e.target.value)}
-                        placeholder="Write your message..."
+                        placeholder="Write your message"
                         maxLength={2000}
                         rows={4}
                         className="border-border bg-background placeholder:text-muted-foreground focus:ring-ring w-full resize-none rounded-md border px-3 py-2 text-sm focus:ring-2 focus:ring-offset-1 focus:outline-none"
@@ -801,11 +812,11 @@ function ItemCardComponent({
                                 </div>
 
                                 <div className="border-border/70 bg-muted/45 flex items-center justify-between rounded-lg border p-2.5">
-                                    <span className="text-muted-foreground text-xs font-medium tracking-wider uppercase">
+                                    <span className="text-muted-foreground text-xs font-medium">
                                         Original Price
                                     </span>
                                     <div className="text-right">
-                                        <span className="text-foreground text-base font-bold">
+                                        <span className="text-foreground text-base font-semibold">
                                             €{item.price || "0.00"}
                                         </span>
                                         {hasDifferentTotalPrice && (
@@ -884,7 +895,7 @@ function ItemCardComponent({
                 >
                     <button
                         onClick={() => setSelectedImgIndex(null)}
-                        className="group fixed top-6 right-6 z-60 flex h-12 w-12 cursor-pointer items-center justify-center rounded-full border border-white/10 bg-black/20 text-white shadow-2xl backdrop-blur-xl transition-all hover:scale-110 hover:bg-black/40 active:scale-95"
+                        className="group fixed top-6 right-6 z-60 flex h-12 w-12 cursor-pointer items-center justify-center rounded-full border border-white/10 bg-black/20 text-white shadow-2xl backdrop-blur-xl transition-[background-color,transform] hover:bg-black/40 active:scale-95"
                     >
                         <XIcon className="h-6 w-6 transition-transform group-hover:rotate-90" />
                     </button>
@@ -893,13 +904,13 @@ function ItemCardComponent({
                         <>
                             <button
                                 onClick={handlePrevImage}
-                                className="fixed top-1/2 left-6 z-60 flex h-12 w-12 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-white/10 bg-black/20 text-white shadow-2xl backdrop-blur-xl transition-all hover:scale-110 hover:bg-black/40 active:scale-95"
+                                className="fixed top-1/2 left-6 z-60 flex h-12 w-12 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-white/10 bg-black/20 text-white shadow-2xl backdrop-blur-xl transition-[background-color,transform] hover:bg-black/40 active:scale-95"
                             >
                                 <ChevronLeft className="h-6 w-6 pr-0.5" />
                             </button>
                             <button
                                 onClick={handleNextImage}
-                                className="fixed top-1/2 right-6 z-60 flex h-12 w-12 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-white/10 bg-black/20 text-white shadow-2xl backdrop-blur-xl transition-all hover:scale-110 hover:bg-black/40 active:scale-95"
+                                className="fixed top-1/2 right-6 z-60 flex h-12 w-12 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-white/10 bg-black/20 text-white shadow-2xl backdrop-blur-xl transition-[background-color,transform] hover:bg-black/40 active:scale-95"
                             >
                                 <ChevronRight className="h-6 w-6 pl-0.5" />
                             </button>
@@ -931,25 +942,25 @@ ItemCard.displayName = "ItemCard";
 export function ItemCardSkeleton() {
     return (
         <div className="border-border/70 bg-card flex flex-col overflow-hidden rounded-lg border">
-            <div className="bg-muted aspect-4/5 animate-pulse" />
+            <div className="ui-skeleton aspect-4/5" />
             <div className="space-y-3 p-3.5">
                 <div className="flex items-start justify-between gap-4">
                     <div className="space-y-2">
-                        <div className="bg-muted h-4 w-32 animate-pulse rounded" />
-                        <div className="bg-muted h-4 w-24 animate-pulse rounded" />
+                        <div className="ui-skeleton h-4 w-32 rounded" />
+                        <div className="ui-skeleton h-4 w-24 rounded" />
                     </div>
-                    <div className="bg-muted h-5 w-12 animate-pulse rounded" />
+                    <div className="ui-skeleton h-5 w-12 rounded" />
                 </div>
                 <div className="flex gap-1.5 pt-1">
-                    <div className="bg-muted h-5 w-10 animate-pulse rounded" />
-                    <div className="bg-muted h-5 w-14 animate-pulse rounded" />
+                    <div className="ui-skeleton h-5 w-10 rounded" />
+                    <div className="ui-skeleton h-5 w-14 rounded" />
                 </div>
                 <div className="border-border/60 flex justify-between border-t pt-3">
-                    <div className="bg-muted h-3 w-20 animate-pulse rounded" />
-                    <div className="bg-muted h-3 w-10 animate-pulse rounded" />
+                    <div className="ui-skeleton h-3 w-20 rounded" />
+                    <div className="ui-skeleton h-3 w-10 rounded" />
                 </div>
             </div>
-            <div className="bg-muted/60 h-10 animate-pulse border-t" />
+            <div className="ui-skeleton h-10 border-t" />
         </div>
     );
 }

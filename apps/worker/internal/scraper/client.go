@@ -3,6 +3,7 @@ package scraper
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -49,6 +50,8 @@ func acceptLanguageForDomain(domain string) string {
 		return "en-GB,en-US;q=0.9,en;q=0.8"
 	case strings.Contains(domain, "vinted.ie"):
 		return "en-IE,en;q=0.9"
+	case strings.Contains(domain, "vinted.com"):
+		return "en-US,en;q=0.9"
 	case strings.Contains(domain, "vinted.at"):
 		return "de-AT,de;q=0.9,en;q=0.7"
 	case strings.Contains(domain, "vinted.be"):
@@ -202,9 +205,23 @@ type Client struct {
 	trackerMu       sync.Mutex
 	lastTxBytes     int64
 	lastRxBytes     int64
-	warmedMu        sync.Mutex
-	warmed          map[string]bool
-	catalogReady    map[string]bool
+	// Session changes wait for requests using the old jar to finish. Warmup
+	// holds the exclusive lock; ordinary requests may still run concurrently.
+	sessionMu           sync.RWMutex
+	warmedMu            sync.Mutex
+	warmed              map[string]bool
+	catalogReady        map[string]bool
+	warmFlights         map[string]*warmFlight
+	warmGenerations     map[string]uint64
+	sessionResetPending bool
+	// warmUp replaces the network warmup in tests.
+	warmUp func(ctx context.Context, domain string) error
+}
+
+// warmFlight is one in-progress warmup that concurrent callers wait on.
+type warmFlight struct {
+	done chan struct{}
+	err  error
 }
 
 func NewClient(proxyURL string, trafficRecorder func(txBytes int64, rxBytes int64)) (*Client, error) {
@@ -436,6 +453,51 @@ func (c *Client) WarmUpRegion(domain string) error {
 }
 
 func (c *Client) WarmUpRegionContext(ctx context.Context, domain string) error {
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	c.warmedMu.Lock()
+	if c.sessionResetPending {
+		if c.HttpClient != nil {
+			c.HttpClient.SetCookieJar(tls_client.NewCookieJar())
+			c.HttpClient.CloseIdleConnections()
+		}
+		c.sessionResetPending = false
+	}
+	if c.warmGenerations == nil {
+		c.warmGenerations = make(map[string]uint64)
+	}
+	// Register the replacement before network work so late rejections cannot
+	// discard it, and resets during warmup can invalidate its result.
+	c.warmGenerations[domain]++
+	generation := c.warmGenerations[domain]
+	c.warmedMu.Unlock()
+
+	var err error
+	if c.warmUp != nil {
+		err = c.warmUp(ctx, domain)
+	} else {
+		err = c.warmUpRegionContext(ctx, domain)
+	}
+	c.warmedMu.Lock()
+	if err == nil && c.warmGenerations[domain] == generation {
+		if c.warmed == nil {
+			c.warmed = make(map[string]bool)
+		}
+		if c.catalogReady == nil {
+			c.catalogReady = make(map[string]bool)
+		}
+		c.warmed[domain] = true
+		c.catalogReady[domain] = true
+	}
+	c.warmedMu.Unlock()
+	return err
+}
+
+func (c *Client) warmUpRegionContext(ctx context.Context, domain string) error {
 	// The regional help page establishes the anonymous cookie session without
 	// downloading the substantially larger marketplace homepage. Fall back only
 	// when that route is unsupported; retrying transport or access failures via
@@ -506,9 +568,6 @@ func (c *Client) warmUpRegionURLContext(ctx context.Context, domain string, init
 		resp.Body.Close()
 		c.FlushTrackedTraffic()
 		c.synchronizeCatalogCookies(domain)
-		c.warmedMu.Lock()
-		c.catalogReady[domain] = true
-		c.warmedMu.Unlock()
 		return nil
 	}
 
@@ -548,29 +607,126 @@ func (c *Client) EnsureWarm(domain string) error {
 	return c.EnsureWarmContext(context.Background(), domain)
 }
 
+// EnsureWarmContext establishes the anonymous session once per client and
+// domain. Requests that arrive while a warmup is in flight wait for it instead
+// of each sending their own: parallel warmups through one exit multiply the
+// request count and overwrite each other's cookies.
 func (c *Client) EnsureWarmContext(ctx context.Context, domain string) error {
-	c.warmedMu.Lock()
-	if c.warmed[domain] {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		c.warmedMu.Lock()
+		if c.warmed[domain] {
+			c.warmedMu.Unlock()
+			return nil
+		}
+		flight := c.warmFlights[domain]
+		if flight == nil {
+			if err := c.leadWarmupLocked(ctx, domain); err != nil {
+				return err
+			}
+			// A pool report can invalidate a session during warmup. Its result
+			// must not mark that rejected generation ready for new requests.
+			continue
+		}
 		c.warmedMu.Unlock()
-		return nil
+
+		select {
+		case <-flight.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if flight.err == nil {
+			continue
+		}
+		// The leader's request may have been cancelled or timed out on its own
+		// deadline, for example as the losing side of a hedge. That is not this
+		// caller's failure, so it retries while its own context is alive.
+		if errors.Is(flight.err, context.Canceled) || errors.Is(flight.err, context.DeadlineExceeded) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			continue
+		}
+		return flight.err
 	}
+}
+
+// leadWarmupLocked runs the warmup for every waiting caller. It is entered
+// with warmedMu held and releases it.
+func (c *Client) leadWarmupLocked(ctx context.Context, domain string) error {
+	flight := &warmFlight{done: make(chan struct{})}
+	if c.warmFlights == nil {
+		c.warmFlights = make(map[string]*warmFlight)
+	}
+	c.warmFlights[domain] = flight
 	c.warmedMu.Unlock()
 
-	if err := c.WarmUpRegionContext(ctx, domain); err != nil {
-		return err
-	}
+	err := c.WarmUpRegionContext(ctx, domain)
 
 	c.warmedMu.Lock()
-	c.warmed[domain] = true
+	delete(c.warmFlights, domain)
 	c.warmedMu.Unlock()
-	return nil
+
+	flight.err = err
+	close(flight.done)
+	return err
 }
 
 func (c *Client) ResetWarm(domain string) {
 	c.warmedMu.Lock()
-	delete(c.warmed, domain)
-	delete(c.catalogReady, domain)
+	c.discardSessionLocked(domain)
 	c.warmedMu.Unlock()
+}
+
+// discardSessionLocked invalidates immediately, including while a replacement
+// is warming. The next warmup swaps the jar only after old requests have drained,
+// so late Set-Cookie responses cannot contaminate the replacement session.
+// A jar belongs to the whole client, so invalidate every domain it warmed.
+func (c *Client) discardSessionLocked(domain string) {
+	clear(c.warmed)
+	clear(c.catalogReady)
+	if c.warmGenerations == nil {
+		c.warmGenerations = make(map[string]uint64)
+	}
+	c.warmGenerations[domain]++
+	for otherDomain := range c.warmGenerations {
+		if otherDomain != domain {
+			c.warmGenerations[otherDomain]++
+		}
+	}
+	c.sessionResetPending = true
+}
+
+// warmGeneration identifies the session a request is about to use.
+func (c *Client) warmGeneration(domain string) uint64 {
+	c.warmedMu.Lock()
+	defer c.warmedMu.Unlock()
+	return c.warmGenerations[domain]
+}
+
+// resetWarmIfGeneration discards the session only if it is still the one the
+// caller saw rejected. When another request has already replaced it, resetting
+// again would throw away the fresh session under the requests now using it.
+func (c *Client) resetWarmIfGeneration(domain string, generation uint64) {
+	c.warmedMu.Lock()
+	if c.warmGenerations[domain] == generation {
+		c.discardSessionLocked(domain)
+	}
+	c.warmedMu.Unlock()
+}
+
+// do protects jar access and response cookie writes through receipt of headers.
+// Catalog attempts hold sessionMu for their entire attempt instead, so their
+// readiness check, generation and anonymous headers all use the same session.
+func (c *Client) do(req *http.Request) (*http.Response, error) {
+	c.sessionMu.RLock()
+	defer c.sessionMu.RUnlock()
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	return c.HttpClient.Do(req)
 }
 
 func (c *Client) CatalogReady(domain string) bool {

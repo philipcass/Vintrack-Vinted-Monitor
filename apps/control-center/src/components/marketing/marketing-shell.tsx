@@ -14,7 +14,7 @@ export function LogoMark({ className = "" }: { className?: string }) {
         <span
             className={`bg-foreground text-background inline-flex items-center justify-center rounded-md shadow-sm ${className}`}
         >
-            <span className="text-xs font-black">V</span>
+            <span className="text-xs font-semibold">V</span>
         </span>
     );
 }
@@ -61,6 +61,12 @@ export function MarketingHeader() {
                         href="/self-hosted-vinted-monitor"
                     >
                         Self-host
+                    </Link>
+                    <Link
+                        className="hover:text-foreground transition-colors"
+                        href="/guides"
+                    >
+                        Guides
                     </Link>
                 </nav>
 
@@ -189,6 +195,12 @@ export function MarketingFooter() {
                             href="/self-hosted-vinted-monitor"
                         >
                             Self-hosting
+                        </Link>
+                        <Link
+                            className="text-muted-foreground hover:text-foreground block transition-colors"
+                            href="/guides"
+                        >
+                            Guides
                         </Link>
                     </div>
                     <div className="space-y-3">

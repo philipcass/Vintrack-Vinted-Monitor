@@ -50,6 +50,15 @@ func (s *Store) EnqueueAlertNotification(ctx context.Context, request model.Aler
 }
 
 func enqueueAlertNotificationTx(ctx context.Context, tx *sql.Tx, request model.AlertNotificationRequest) (bool, error) {
+	if request.UserID != "" {
+		var allowed bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM "User" WHERE id = $1 AND banned_at IS NULL)`, request.UserID).Scan(&allowed); err != nil {
+			return false, err
+		}
+		if !allowed {
+			return false, nil
+		}
+	}
 	payload, err := json.Marshal(request.Payload)
 	if err != nil {
 		return false, fmt.Errorf("marshal alert payload: %w", err)
@@ -145,6 +154,20 @@ func enqueueAlertNotificationTx(ctx context.Context, tx *sql.Tx, request model.A
 		}
 	}
 	return deliveryCount > 0, nil
+}
+
+// A queued in-memory claim may have been revoked since the batch was read.
+func (s *Store) AlertDeliveryAllowed(ctx context.Context, delivery model.AlertDelivery) (bool, error) {
+	var allowed bool
+	err := s.alertPool().QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM alert_deliveries delivery
+			JOIN alert_notifications notification ON notification.id = delivery.notification_id
+			LEFT JOIN "User" member ON member.id = notification.user_id
+			WHERE delivery.id = $1 AND delivery.claim_token = $2 AND delivery.status = 'processing'
+			  AND (notification.user_id IS NULL OR (member.id IS NOT NULL AND member.banned_at IS NULL))
+		)`, delivery.ID, delivery.ClaimToken).Scan(&allowed)
+	return allowed, err
 }
 
 func (s *Store) ClaimAlertDelivery(ctx context.Context, claimToken string) (*model.AlertDelivery, error) {
@@ -767,6 +790,27 @@ func (s *Store) CloseProxyIncident(ctx context.Context, monitorID int, reason st
 		UPDATE monitor_proxy_incidents
 		SET recovered_at = NOW(), end_reason = $2, last_wait_at = GREATEST(last_wait_at, started_at)
 		WHERE monitor_id = $1 AND recovered_at IS NULL`, monitorID, reason)
+	return err
+}
+
+// CloseProxyIncidents closes the open incidents of many monitors in one
+// statement. The monitor sync calls this every few seconds for every monitor
+// that cannot have an incident, so one round trip per monitor adds up.
+func (s *Store) CloseProxyIncidents(ctx context.Context, monitorIDs []int, reason string) error {
+	if len(monitorIDs) == 0 {
+		return nil
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "recovered"
+	}
+	ids := make([]int64, len(monitorIDs))
+	for index, id := range monitorIDs {
+		ids[index] = int64(id)
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE monitor_proxy_incidents
+		SET recovered_at = NOW(), end_reason = $2, last_wait_at = GREATEST(last_wait_at, started_at)
+		WHERE monitor_id = ANY($1) AND recovered_at IS NULL`, pq.Array(ids), reason)
 	return err
 }
 

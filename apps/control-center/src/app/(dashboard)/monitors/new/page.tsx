@@ -1,5 +1,7 @@
 "use client";
 
+import { GuideHelpLink } from "@/components/guides/guide-help-link";
+
 import {
     OwnProxyUsageSummary,
     type OwnProxyUsage,
@@ -9,6 +11,7 @@ import { createMonitor, testDiscordWebhook } from "@/actions/monitor";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { SavedDiscordWebhookSelect } from "@/components/monitors/saved-discord-webhook-select";
 import { Label } from "@/components/ui/label";
 import { CategoryPicker } from "@/components/monitors/category-picker";
 import { BrandPicker } from "@/components/monitors/brand-picker";
@@ -489,7 +492,7 @@ export default function NewMonitorPage() {
                         </Link>
                     </Button>
                     <div>
-                        <h1 className="text-2xl font-bold tracking-tight">
+                        <h1 className="text-2xl font-semibold tracking-tight">
                             Create Monitor
                         </h1>
                         <p className="text-muted-foreground mt-0.5 text-sm">
@@ -536,7 +539,7 @@ export default function NewMonitorPage() {
                     </Link>
                 </Button>
                 <div>
-                    <h1 className="text-2xl font-bold tracking-tight">
+                    <h1 className="text-2xl font-semibold tracking-tight">
                         Create Monitor
                     </h1>
                     <p className="text-muted-foreground mt-0.5 text-sm">
@@ -1226,6 +1229,9 @@ export default function NewMonitorPage() {
                                     : "Not configured"
                             }
                         >
+                            <GuideHelpLink href="/guide/notifications#discord">
+                                Discord and Telegram setup guide
+                            </GuideHelpLink>
                             <div className="space-y-2">
                                 <Label
                                     htmlFor="discord_webhook"
@@ -1236,11 +1242,15 @@ export default function NewMonitorPage() {
                                         (optional)
                                     </span>
                                 </Label>
+                                <SavedDiscordWebhookSelect
+                                    value={webhookUrl}
+                                    onChange={setWebhookUrl}
+                                />
                                 <div className="flex gap-2">
                                     <Input
                                         name="discord_webhook"
                                         id="discord_webhook"
-                                        placeholder="https://discord.com/api/webhooks/..."
+                                        placeholder="https://discord.com/api/webhooks/"
                                         value={webhookUrl}
                                         onChange={(e) =>
                                             setWebhookUrl(e.target.value)
@@ -1495,6 +1505,7 @@ export default function NewMonitorPage() {
                                 size="sm"
                                 type="submit"
                                 className="w-full gap-1.5"
+                                aria-busy={isCreating}
                                 disabled={
                                     isCreating ||
                                     loading ||

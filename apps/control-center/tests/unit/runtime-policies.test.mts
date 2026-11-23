@@ -1,10 +1,30 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { REGIONS } from "../../src/lib/regions.ts";
 import {
+    DEFAULT_FREE_PROXY_POLICY,
     parseFreeProxyPolicy,
     parseWorkerPolicy,
 } from "../../src/lib/runtime-policies.ts";
+
+test("the default starter pool covers the US and only known regions", () => {
+    const starterRegions = DEFAULT_FREE_PROXY_POLICY.starterRegions.split(",");
+    assert.deepEqual(starterRegions, [
+        "de",
+        "fr",
+        "it",
+        "es",
+        "nl",
+        "be",
+        "at",
+        "us",
+    ]);
+    const known = new Set(REGIONS.map((region) => region.code));
+    for (const region of starterRegions) {
+        assert.equal(known.has(region), true, region);
+    }
+});
 
 test("old worker policy documents receive seller TTL defaults", () => {
     const policy = parseWorkerPolicy(
@@ -48,6 +68,16 @@ test("old free proxy policy documents receive disabled canary defaults", () => {
     assert.equal(policy?.adaptivePacingEnabled, false);
     assert.deepEqual(policy?.adaptiveRegions, ["de", "fr"]);
     assert.equal(policy?.maxRequestsPerProxySecond, 0.5);
+    assert.equal(policy?.maxAdmissionDelayMs, 1500);
+});
+
+test("free proxy admission delays are capped to prevent long monitor queues", () => {
+    const policy = parseFreeProxyPolicy(
+        JSON.stringify({
+            ...DEFAULT_FREE_PROXY_POLICY,
+            maxAdmissionDelayMs: 30_000,
+        }),
+    );
     assert.equal(policy?.maxAdmissionDelayMs, 1500);
 });
 

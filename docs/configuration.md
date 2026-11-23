@@ -4,8 +4,13 @@ Vintrack reads deployment settings from the root `.env` through Docker Compose.
 Start with:
 
 ```bash
-make init
+make setup
 ```
+
+`make setup` creates `.env`, generates the secrets and asks for your public URL
+and Discord login. `make init` does the same without asking questions, for when
+you prefer to edit `.env` by hand. Check the result with `make config-check`
+(needs Node.js on the host).
 
 Treat `.env` as a secret. Never commit it or paste it into an issue.
 
@@ -46,6 +51,14 @@ VINTRACK_SITE_ADDRESS=vintrack.example.com
 The worker resolves canonical `AUTH_URL`, then the deprecated `APP_PUBLIC_URL` and `DASHBOARD_URL` fallbacks. Values must be absolute origins and must agree when several are
 configured. Production requires HTTPS and rejects local or temporary tunnel
 origins; Vintrack omits dashboard buttons while configuration health is red.
+
+For an instance on your own computer, keep the defaults and start with
+`make local`: the stack then runs without Caddy, `VINTRACK_SITE_ADDRESS` is
+unused, and the dashboard is served on `http://localhost:3000`. Use the same
+command behind your own reverse proxy and forward it to `127.0.0.1:3000`.
+
+`make setup` writes both values for either case, and `make config-check`
+reports a `VINTRACK_SITE_ADDRESS` that does not match the `AUTH_URL` hostname.
 
 Search indexing is disabled by default so self-hosted instances do not compete
 with identical marketing content accidentally. Enable `SEO_INDEXING_ENABLED`
@@ -190,46 +203,33 @@ TELEGRAM_BOT_USERNAME=
 TELEGRAM_WEBHOOK_SECRET=
 ```
 
+`make init` and `make setup` generate `TELEGRAM_WEBHOOK_SECRET`. It can stay
+set while the bot is unused.
+
 For an enabled bot:
 
 1. Create a bot with [@BotFather](https://t.me/BotFather).
-2. Set the bot token, public username without `@`, and a random webhook secret.
-3. Ensure `AUTH_URL` is the canonical public HTTPS origin.
+2. Set the bot token and the public username without `@`.
+3. Ensure `AUTH_URL` is the canonical public HTTPS origin. Telegram cannot
+   deliver webhooks to a localhost instance.
 4. Recreate the services so they load the new settings:
 
    ```bash
    docker compose up -d --force-recreate control-center worker
    ```
 
-5. Register and verify the webhook from the repository root. This reads secrets
-   inside the container, keeping the bot token out of command arguments and
-   shell history:
+5. Register and verify the webhook from the repository root:
 
    ```bash
-   docker compose exec -T control-center node --input-type=module <<'NODE'
-   const { TELEGRAM_BOT_TOKEN: token, TELEGRAM_WEBHOOK_SECRET: secret, AUTH_URL: origin } = process.env;
-   if (!token || !secret || !origin?.startsWith("https://")) {
-     throw new Error("Set the Telegram token, webhook secret and HTTPS AUTH_URL first.");
-   }
-   const target = new URL("/api/telegram/webhook", origin).href;
-   async function call(method, body) {
-     const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-       method: "POST", body,
-     });
-     const data = await response.json();
-     if (!response.ok || !data.ok) throw new Error(`Telegram ${method} failed; check the bot settings.`);
-     return data.result;
-   }
-   await call("setWebhook", new URLSearchParams({ url: target, secret_token: secret }));
-   const info = await call("getWebhookInfo");
-   if (info.url !== target) throw new Error("Telegram webhook URL does not match AUTH_URL.");
-   console.log("Webhook registered:", info.url);
-   console.log("Pending updates:", info.pending_update_count);
-   NODE
+   make telegram-webhook
    ```
 
-   Generate `TELEGRAM_WEBHOOK_SECRET` with `openssl rand -hex 32`. This uses
-   Telegram's documented [webhook API](https://core.telegram.org/bots/api#setwebhook).
+   The command reads the bot token and the secret inside the container, so
+   they stay out of command arguments and shell history. It uses Telegram's
+   documented [webhook API](https://core.telegram.org/bots/api#setwebhook).
+   The secret is required: Vintrack rejects every webhook update while
+   `TELEGRAM_WEBHOOK_SECRET` is empty, and Telegram only accepts the characters
+   `A-Z`, `a-z`, `0-9`, `_` and `-` in it (`openssl rand -hex 32`).
    A bot can have only one webhook; use a separate bot for separate instances.
 
 The webhook target is:
@@ -273,12 +273,51 @@ Shared public proxies are volatile and should not be treated as guaranteed
 capacity. Configure imports, regions, thresholds, and pool availability in the
 admin settings, and use owned capacity for sustained deployments.
 
+Shared pools always enforce their configured per-proxy catalog request limit,
+including when a pool is ready. The default is one request every two seconds per
+proxy. Adaptive pacing can reduce this budget when enabled; disabling it keeps
+the fixed request limit in place.
+
+Within each monitor worker, regional catalog and seller pools share this budget
+for the same proxy, including background requests. Additional sessions and pool
+recreation do not create extra admission capacity.
+
+Adaptive reductions respond to regional HTTP 429 pressure with at least twenty
+observed requests in the window. Transport failures and isolated rate limits
+continue to cool down the affected clients without throttling the entire region.
+Active windows without rate limits gradually restore the regional budget, while
+the shared per-proxy limit remains enforced.
+
+Capacity pressure disables speculative parallel catalog fetches. A completed
+transport failure can still try another exit, waiting briefly for an available
+admission slot within the original deadline and shared request budget. Access-denied, authentication and
+rate-limit responses do not enable this sequential retry.
+
 When a shared pool drops below its normal capacity threshold, existing monitors
-continue in a limited mode using only independently validated proxies. Catalog
-requests are paced at no more than one every two seconds per proxy, so search
-intervals can grow while capacity recovers. The dashboard may show the pool as
-recovering during this period. If no validated proxies remain, monitors wait and resume
+continue in a limited mode using only independently validated proxies, at no more
+than one catalog request every two seconds per proxy. Search intervals can grow
+while capacity recovers. The dashboard may show the pool as recovering during
+this period. If no validated proxies remain, monitors wait and resume
 automatically when safe capacity returns.
+
+### Request checkout network
+
+Request checkout uses the first entry of the member's selected checkout proxy
+group for every step and accepts the same line formats as above. It never falls
+back to the server's own address. If that proxy cannot be reached, rejects its
+credentials or reports an unpaid plan, the buy link says so, nothing is sent to
+Vinted and the link can be used again.
+
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `CHECKOUT_DEV_DIRECT_CONNECTION` | Development only. `true` lets request checkout connect directly from the machine running `vinted-service` and ignore proxy groups. | `false` |
+| `APP_ENV` | Environment of `vinted-service`. Compose passes `production` unless you set another value. | `production` |
+
+Use the direct connection only on a private development machine, where the
+service shares the network of your signed-in browser. On a shared instance it
+would send every member's checkout from the same server address, so
+`vinted-service` refuses to start with it in production. To use it, set both
+`APP_ENV=development` and `CHECKOUT_DEV_DIRECT_CONNECTION=true`.
 
 ### Choosing a provider
 
@@ -326,6 +365,18 @@ schedules use only the selected verified group and never fall back to server or
 direct traffic. Free public proxies are not used for Price Watch polling. Set
 `AUTH_URL` to the public HTTPS origin so Discord and Telegram alerts can
 link directly to the corresponding Price Watch.
+
+A watch ends on its own when its listing is gone. Two consecutive checks that
+find the listing sold or removed stop every watch on it and show **Sold** or
+**Removed** on the Price Watches page; the confirming check runs about a minute
+after the first. A failed request in between does not reset that count. A
+reserved or hidden listing still exists, so it stays watched and is labelled
+**Reserved** or **Hidden** until it returns to sale or is sold. A stopped watch
+can be resumed, which validates the listing again.
+
+When a watch ends this way, members who have notifications enabled for it get
+one Discord or Telegram message naming the reason, the last price seen and the
+listing link. It uses the same channels as the watch's price-drop alerts.
 
 ## Worker behavior
 

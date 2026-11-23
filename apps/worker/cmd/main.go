@@ -45,15 +45,17 @@ var (
 
 const (
 	proxyScrapeFallbackURL = "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=text"
-	proxiflyHTTPListURL    = "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt"
-	proxiflyHTTPSListURL   = "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/https/data.txt"
-	proxiflySOCKS4ListURL  = "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks4/data.txt"
-	proxiflySOCKS5ListURL  = "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt"
-	proxiflyCountryBaseURL = "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/"
+	// Branch aliases on third-party CDNs can lag far behind the live lists.
+	proxiflyHTTPListURL    = "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt"
+	proxiflyHTTPSListURL   = "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/https/data.txt"
+	proxiflySOCKS4ListURL  = "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/socks4/data.txt"
+	proxiflySOCKS5ListURL  = "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/socks5/data.txt"
+	proxiflyCountryBaseURL = "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries/"
 	databayHTTPListURL     = "https://raw.githubusercontent.com/databay-labs/free-proxy-list/master/http.txt"
 	databaySOCKS4ListURL   = "https://raw.githubusercontent.com/databay-labs/free-proxy-list/master/socks4.txt"
 	databaySOCKS5ListURL   = "https://raw.githubusercontent.com/databay-labs/free-proxy-list/master/socks5.txt"
 	monosansProxyListURL   = "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/all.txt"
+	verifiedHTTPSListURL   = "https://raw.githubusercontent.com/maximilianfeix/free-proxy-list/main/https.txt"
 )
 
 const (
@@ -547,7 +549,9 @@ func refreshFreeProxyRegion(
 	}
 
 	previous := freeProxyPools.Snapshot(region)
-	if previous.Version == 0 {
+	if previous.Version == 0 || previous.Reason == proxy.RegionInactiveReason {
+		// A region that was never published, or that returns after its last
+		// free monitor paused, resumes from the persisted serving state.
 		previous = persistedFreeProxyServingSnapshot(refreshCtx, store, region)
 	}
 	serving, state, reason, readyObservations := freeProxyServingDecision(
@@ -555,6 +559,10 @@ func refreshFreeProxyRegion(
 		activeCount,
 		minActive,
 	)
+	if previous.State != state {
+		log.Printf("free proxy serving state changed for %s: %s -> %s (mature %d, minimum %d, reason %s)",
+			region, previous.State, state, activeCount, minActive, reason)
+	}
 	if !serving && state != "limited" {
 		freeProxyPools.Publish(region, "", state, activeCount, reason, readyObservations)
 		freeProxyRefreshState.forgetRegion(region)
@@ -871,6 +879,7 @@ func checkFreeProxies(ctx context.Context, store *database.Store) {
 	}
 	protocolCounts := make(map[string]int)
 	sourceCounts := make(map[string]int)
+	regionCounts := make(map[string]int)
 	log.Printf(
 		"free proxy check started: cycle budget %d across %d regions (wave size %d, timeout %s)",
 		totalBudget,
@@ -949,15 +958,18 @@ func checkFreeProxies(ctx context.Context, store *database.Store) {
 				return
 			}
 			groupBudget := 0
+			regionLimits := make(map[string]int, len(groupRegions))
 			for _, region := range groupRegions {
 				groupBudget += remainingByRegion[region]
+				regionLimits[region] = min(remainingByRegion[region], freeProxyRegionConcurrency(region, perRegionConcurrency, time.Now()))
 			}
 			limit = min(limit, groupBudget)
-			candidates, claimErr := store.ClaimFreeProxiesDueForCheck(
+			candidates, claimErr := store.ClaimFreeProxiesDueForCheckWithRegionLimits(
 				cycleCtx,
 				groupRegions,
 				limit,
 				bootstrap,
+				regionLimits,
 			)
 			if claimErr != nil {
 				if cycleCtx.Err() != nil {
@@ -994,6 +1006,7 @@ func checkFreeProxies(ctx context.Context, store *database.Store) {
 		for _, candidate := range candidates {
 			protocolCounts[candidate.Protocol]++
 			sourceCounts[candidate.Source]++
+			regionCounts[candidate.Region]++
 		}
 
 		wave := validateFreeProxyWave(
@@ -1056,7 +1069,7 @@ func checkFreeProxies(ctx context.Context, store *database.Store) {
 	)
 
 	log.Printf(
-		"free proxy check completed: %d waves, %d checked, %d passed, %d failed, %d canceled, %d persistence failures in %s (errors %v, stages %v, protocols %v, sources %v)",
+		"free proxy check completed: %d waves, %d checked, %d passed, %d failed, %d canceled, %d persistence failures in %s (errors %v, stages %v, protocols %v, sources %v, regions %v)",
 		waves,
 		total.Checked,
 		total.Passed,
@@ -1068,6 +1081,7 @@ func checkFreeProxies(ctx context.Context, store *database.Store) {
 		stageCounts,
 		protocolCounts,
 		sourceCounts,
+		regionCounts,
 	)
 }
 
@@ -1211,17 +1225,17 @@ const (
 	freeProxyRegionWorkIdle
 )
 
-// Recovery capacity goes to regions below serving readiness. A running pool
-// refilling its larger reserve must not compete at the same priority as an
-// unavailable one. Cold configured regions still retain a recovery lane.
+// Recovery capacity goes to used regions below serving readiness. Refilling a
+// running pool's reserve has lower priority. Unused configured regions retain
+// the background lane even when cold, so they cannot crowd out live monitors.
 func freeProxyRegionWorkClassFor(activeCount int, target int, minimum int, used bool) freeProxyRegionWorkClass {
+	if !used {
+		return freeProxyRegionWorkIdle
+	}
 	if activeCount < max(1, min(target, minimum)) {
 		return freeProxyRegionWorkRecovery
 	}
-	if used {
-		return freeProxyRegionWorkKeepalive
-	}
-	return freeProxyRegionWorkIdle
+	return freeProxyRegionWorkKeepalive
 }
 
 // Cap claims at the slots each region can actually use. Otherwise a single
@@ -2295,8 +2309,12 @@ func freeProxyRegions(store *database.Store) ([]string, error) {
 	return freeProxyRegionsContext(context.Background(), store)
 }
 
+// defaultFreeProxyStarterRegions applies when no starter-region policy is
+// stored. It matches the control center's default policy.
+const defaultFreeProxyStarterRegions = "de,fr,it,es,nl,be,at,us"
+
 func freeProxyRegionsContext(ctx context.Context, store *database.Store) ([]string, error) {
-	starterRegionValue := "de,fr,it,es,nl,be,at"
+	starterRegionValue := defaultFreeProxyStarterRegions
 	if value, ok, settingErr := store.GetSettingValueContext(ctx, "free_proxy_starter_regions"); settingErr != nil {
 		return nil, settingErr
 	} else if ok {
@@ -2380,6 +2398,7 @@ func freeProxyImportURLsContext(ctx context.Context, store *database.Store, impo
 		databaySOCKS5ListURL,
 		databaySOCKS4ListURL,
 		monosansProxyListURL,
+		verifiedHTTPSListURL,
 	} {
 		if seen[sourceURL] {
 			continue
@@ -2424,6 +2443,9 @@ func freeProxySourceContext(ctx context.Context, store *database.Store, importUR
 	}
 	if strings.Contains(importURL, "monosans/proxy-list") {
 		return "monosans"
+	}
+	if strings.Contains(importURL, "maximilianfeix/free-proxy-list") {
+		return "proxy-scraper:https"
 	}
 	if source, err := settingStringContext(ctx, store, "free_proxy_import_source", ""); err == nil && source != "" {
 		if strings.HasPrefix(source, "iplocate") {

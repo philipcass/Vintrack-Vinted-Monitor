@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"runtime"
 	"sort"
@@ -161,11 +162,12 @@ func (s *Store) ClaimProxyGroupCheckJobContext(ctx context.Context, maximumSize 
 		WITH candidate AS (
 			SELECT id
 			FROM proxy_groups
-			WHERE proxy_check_status = 'pending'
+			WHERE (proxy_check_status = 'pending'
 			   OR (
 				proxy_check_status = 'running'
 				AND proxy_check_started_at < NOW() - INTERVAL '3 minutes'
-			   )
+			   ))
+			  AND EXISTS (SELECT 1 FROM "User" member WHERE member.id = proxy_groups."userId" AND member.banned_at IS NULL)
 			ORDER BY
 				CASE WHEN proxy_check_status = 'pending' THEN 0 ELSE 1 END,
 				proxy_check_requested_at ASC NULLS FIRST
@@ -230,6 +232,15 @@ func (s *Store) UpdateProxyGroupCheckProgressContext(
 		failed,
 	)
 	return err
+}
+
+func (s *Store) ProxyGroupCheckAllowed(ctx context.Context, id int) (bool, error) {
+	var allowed bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM proxy_groups pg JOIN "User" member ON member.id = pg."userId"
+		WHERE pg.id = $1 AND pg.proxy_check_status = 'running' AND member.banned_at IS NULL
+	)`, id).Scan(&allowed)
+	return allowed, err
 }
 
 func (s *Store) CompleteProxyGroupCheckJobContext(
@@ -328,7 +339,30 @@ func (s *Store) alertPool() *sql.DB {
 	return s.db
 }
 
+// withUTCSessionTimeZone pins the session time zone unless the connection
+// string already sets one. Timestamps are stored without a zone and compared
+// with NOW(), so a server whose default zone is not UTC shifts every lease,
+// retry time and retention window by its UTC offset.
+func withUTCSessionTimeZone(connStr string) string {
+	trimmed := strings.TrimSpace(connStr)
+	if trimmed == "" || strings.Contains(strings.ToLower(trimmed), "timezone") {
+		return connStr
+	}
+	if strings.HasPrefix(trimmed, "postgres://") || strings.HasPrefix(trimmed, "postgresql://") {
+		parsed, err := url.Parse(trimmed)
+		if err != nil {
+			return connStr
+		}
+		query := parsed.Query()
+		query.Set("timezone", "UTC")
+		parsed.RawQuery = query.Encode()
+		return parsed.String()
+	}
+	return trimmed + " timezone=UTC"
+}
+
 func NewStore(connStr string, redisCache *cache.RedisCache) (*Store, error) {
+	connStr = withUTCSessionTimeZone(connStr)
 	db, err := sql.Open("postgres", connStr)
 	if err != nil {
 		return nil, fmt.Errorf("sql open: %w", err)
@@ -1052,11 +1086,11 @@ func (s *Store) GetDiverseActiveFreeProxiesContext(
 	return s.getDiverseMatureFreeProxiesContext(ctx, region, limit, true)
 }
 
-// GetDiverseMatureFreeProxiesForRevalidationContext returns the same
-// high-confidence, source-balanced cohort as the serving query, but also
-// includes entries whose 20-minute serving freshness elapsed. This is used
-// only as input to a new validation request; callers must never publish these
-// proxies before that request succeeds and refreshes last_success_at.
+// GetDiverseMatureFreeProxiesForRevalidationContext returns only mature entries
+// whose 20-minute serving freshness elapsed. Rechecking fresh entries on each
+// recovery tick repeatedly cold-starts the small working cohort. Recovered
+// entries must leave this lane immediately and return to the normal schedule.
+// Callers must never publish stale proxies before a new validation succeeds.
 func (s *Store) GetDiverseMatureFreeProxiesForRevalidationContext(
 	ctx context.Context,
 	region string,
@@ -1098,7 +1132,10 @@ func (s *Store) getDiverseMatureFreeProxiesContext(
 			  AND fph.success_streak >= 2
 			  AND fph.failure_streak = 0
 			  AND fph.score >= $3
-			  AND (NOT $4 OR fph.last_success_at >= NOW() - INTERVAL '20 minutes')
+			  AND CASE WHEN $4
+				THEN fph.last_success_at >= NOW() - INTERVAL '20 minutes'
+				ELSE fph.last_success_at < NOW() - INTERVAL '20 minutes'
+			  END
 			  AND fp.status <> 'disabled'
 			  AND (fp.quarantined_until IS NULL OR fp.quarantined_until <= NOW())
 		), network_ranked AS (
@@ -1203,7 +1240,7 @@ func (s *Store) TryClaimActiveFreeProxyForCanaryContext(
 }
 
 // TryClaimMatureFreeProxyForRevalidationContext reserves a previously mature
-// proxy even when its serving freshness elapsed. It is intentionally paired
+// proxy only when its serving freshness elapsed. It is intentionally paired
 // with GetDiverseMatureFreeProxiesForRevalidationContext: the proxy remains
 // unavailable to monitors until RecordFreeProxySuccessContext refreshes it.
 func (s *Store) TryClaimMatureFreeProxyForRevalidationContext(
@@ -1249,7 +1286,10 @@ func (s *Store) tryClaimMatureFreeProxyForCanaryContext(
 				  AND fph.status = 'active'
 				  AND fph.success_streak >= 2
 				  AND fph.failure_streak = 0
-				  AND (NOT $4 OR fph.last_success_at >= NOW() - INTERVAL '20 minutes')
+				  AND CASE WHEN $4
+					THEN fph.last_success_at >= NOW() - INTERVAL '20 minutes'
+					ELSE fph.last_success_at < NOW() - INTERVAL '20 minutes'
+				  END
 			  )
 			FOR UPDATE OF fp SKIP LOCKED
 		)
@@ -1449,6 +1489,7 @@ func (s *Store) UpsertFreeProxiesContext(ctx context.Context, proxies []FreeProx
 						OR EXCLUDED.source LIKE 'proxifly%'
 						OR EXCLUDED.source LIKE 'monosans%'
 						OR EXCLUDED.source LIKE 'databay%'
+						OR EXCLUDED.source LIKE 'proxy-scraper%'
 					  )
 					THEN ARRAY(
 						SELECT DISTINCT source_name
@@ -1465,6 +1506,7 @@ func (s *Store) UpsertFreeProxiesContext(ctx context.Context, proxies []FreeProx
 						OR EXCLUDED.source LIKE 'proxifly%'
 						OR EXCLUDED.source LIKE 'monosans%'
 						OR EXCLUDED.source LIKE 'databay%'
+						OR EXCLUDED.source LIKE 'proxy-scraper%'
 					  )
 					  AND (
 						free_proxies.last_error LIKE 'invalid config:%'
@@ -1482,6 +1524,7 @@ func (s *Store) UpsertFreeProxiesContext(ctx context.Context, proxies []FreeProx
 						OR EXCLUDED.source LIKE 'proxifly%'
 						OR EXCLUDED.source LIKE 'monosans%'
 						OR EXCLUDED.source LIKE 'databay%'
+						OR EXCLUDED.source LIKE 'proxy-scraper%'
 					  )
 					  AND (
 						free_proxies.last_error LIKE 'invalid config:%'
@@ -1528,6 +1571,7 @@ func (s *Store) UpsertFreeProxiesContext(ctx context.Context, proxies []FreeProx
 				OR fp.source LIKE 'proxifly%'
 				OR fp.source LIKE 'monosans%'
 				OR fp.source LIKE 'databay%'
+				OR fp.source LIKE 'proxy-scraper%'
 			  )
 			  AND (
 				(fph.status IN ('dead', 'cooldown') AND fph.last_error LIKE 'invalid config:%')
@@ -1659,6 +1703,9 @@ func (s *Store) PruneUnselectedFreeProxiesContext(ctx context.Context, keepProxy
 	}
 	// Never-working imports expire after a day off-feed. A historical success
 	// extends retention to seven days, but must not reserve inventory forever.
+	// A refreshed feed can drop an old, repeatedly failed candidate that a
+	// stale CDN kept publishing. Allow that never-working entry to make room
+	// immediately; young, untested and previously successful entries stay protected.
 	result, err := s.db.ExecContext(ctx, `
 		WITH stale AS (
 			SELECT fp.id
@@ -1669,11 +1716,21 @@ func (s *Store) PruneUnselectedFreeProxiesContext(ctx context.Context, keepProxy
 					OR fp.source LIKE 'proxifly%'
 					OR fp.source LIKE 'monosans%'
 					OR fp.source LIKE 'databay%'
+					OR fp.source LIKE 'proxy-scraper%'
 			  )
 			  AND NOT (fp.proxy_url = ANY($1))
 			  AND fp.status <> 'disabled'
 			  AND (fp.check_claimed_until IS NULL OR fp.check_claimed_until <= NOW())
-			  AND fp.last_seen_at < NOW() - INTERVAL '24 hours'
+			  AND (
+				fp.last_seen_at < NOW() - INTERVAL '24 hours'
+				OR (
+					fp.last_seen_at IS NOT NULL
+					AND fp.created_at < NOW() - INTERVAL '24 hours'
+					AND fp.failure_count >= 3
+					AND fp.success_count = 0
+					AND fp.last_success_at IS NULL
+				)
+			  )
 			  AND (
 				(
 					fp.success_count = 0
@@ -1927,6 +1984,21 @@ func (s *Store) GetFreeProxiesDueForCheck(regions []string, limit int, bootstrap
 }
 
 func (s *Store) ClaimFreeProxiesDueForCheck(ctx context.Context, regions []string, limit int, bootstrap bool) ([]FreeProxyCandidate, error) {
+	return s.ClaimFreeProxiesDueForCheckWithRegionLimits(ctx, regions, limit, bootstrap, nil)
+}
+
+// ClaimFreeProxiesDueForCheckWithRegionLimits bounds the whole wave, including
+// all priority lanes, to each region's available validator slots and budget.
+// A class-wide limit alone can queue most of a wave behind one regional
+// semaphore while other regions' validators sit idle.
+func (s *Store) ClaimFreeProxiesDueForCheckWithRegionLimits(ctx context.Context, regions []string, limit int, bootstrap bool, regionLimits map[string]int) ([]FreeProxyCandidate, error) {
+	var remainingByRegion map[string]int
+	if regionLimits != nil {
+		remainingByRegion = make(map[string]int, len(regionLimits))
+		for region, count := range regionLimits {
+			remainingByRegion[region] = max(0, count)
+		}
+	}
 	if limit <= 0 {
 		limit = 200
 	}
@@ -1940,6 +2012,19 @@ func (s *Store) ClaimFreeProxiesDueForCheck(ctx context.Context, regions []strin
 	defer tx.Rollback()
 
 	claim := func(lane string, claimLimit int) ([]FreeProxyCandidate, error) {
+		var regionalBudget any
+		if remainingByRegion != nil {
+			totalRemaining := 0
+			for _, region := range regions {
+				totalRemaining += remainingByRegion[region]
+			}
+			claimLimit = min(claimLimit, totalRemaining)
+			encoded, err := json.Marshal(remainingByRegion)
+			if err != nil {
+				return nil, err
+			}
+			regionalBudget = string(encoded)
+		}
 		if claimLimit <= 0 {
 			return nil, nil
 		}
@@ -2020,6 +2105,7 @@ func (s *Store) ClaimFreeProxiesDueForCheck(ctx context.Context, regions []strin
 				 AND source_stats.source = source_choice.source
 				 AND source_stats.protocol = fp.protocol
 				WHERE fph.region = ANY($1)
+				  AND ($5::jsonb IS NULL OR COALESCE(($5::jsonb ->> fph.region)::int, 0) > 0)
 				  AND fp.status <> 'disabled'
 				  AND (fp.quarantined_until IS NULL OR fp.quarantined_until <= NOW())
 				  AND (
@@ -2034,7 +2120,15 @@ func (s *Store) ClaimFreeProxiesDueForCheck(ctx context.Context, regions []strin
 					WHEN 'promotion' THEN fph.status = 'pending' AND fph.success_streak = 1 AND fph.failure_streak = 0
 					WHEN 'explore' THEN fph.last_checked_at IS NULL AND NOT source_choice.region_affine
 					WHEN 'region_affine' THEN fph.success_count = 0 AND source_choice.region_affine
-					WHEN 'fanout' THEN fph.success_count = 0 AND fp.success_count > 0 AND NOT source_choice.region_affine
+					WHEN 'fanout' THEN fp.success_count > 0
+						AND fp.last_success_at >= NOW() - INTERVAL '20 minutes'
+						AND (
+							(fph.success_count = 0 AND NOT source_choice.region_affine)
+							OR (
+								fph.success_count > 0 AND fph.status <> 'active'
+								AND fp.last_success_at > COALESCE(fph.last_checked_at, 'epoch'::timestamp)
+							)
+						)
 					WHEN 'keepalive' THEN fph.success_count > 0
 					ELSE TRUE
 				  END
@@ -2062,7 +2156,13 @@ func (s *Store) ClaimFreeProxiesDueForCheck(ctx context.Context, regions []strin
 							last_checked_at ASC NULLS FIRST,
 							score DESC,
 							hourly_order
-					) AS group_rank,
+					) AS group_rank
+				FROM proxy_ranked
+				CROSS JOIN source_summary
+				WHERE proxy_rank = 1
+			), region_ranked AS (
+				SELECT
+					ranked.*,
 					ROW_NUMBER() OVER (
 						PARTITION BY region
 						ORDER BY
@@ -2074,16 +2174,15 @@ func (s *Store) ClaimFreeProxiesDueForCheck(ctx context.Context, regions []strin
 							score DESC,
 							hourly_order
 					) AS region_rank
-				FROM proxy_ranked
-				CROSS JOIN source_summary
-				WHERE proxy_rank = 1
+				FROM ranked
+				WHERE source_count < 2
+				   OR source_rank <= GREATEST(1, CEIL($2::numeric / 2))
 			), due AS (
 				SELECT fph.id, fp.id AS proxy_id, ranked.source
-				FROM ranked
+				FROM region_ranked ranked
 				JOIN free_proxy_health fph ON fph.id = ranked.id
 				JOIN free_proxies fp ON fp.id = ranked.proxy_id
-				WHERE ranked.source_count < 2
-				   OR ranked.source_rank <= GREATEST(1, CEIL($2::numeric / 2))
+				WHERE ($5::jsonb IS NULL OR ranked.region_rank <= COALESCE(($5::jsonb ->> ranked.region)::int, 0))
 				ORDER BY
 					ranked.priority,
 					ranked.region_rank,
@@ -2131,6 +2230,7 @@ func (s *Store) ClaimFreeProxiesDueForCheck(ctx context.Context, regions []strin
 			claimLimit,
 			bootstrap,
 			lane,
+			regionalBudget,
 		)
 		if queryErr != nil {
 			return nil, queryErr
@@ -2152,7 +2252,15 @@ func (s *Store) ClaimFreeProxiesDueForCheck(ctx context.Context, regions []strin
 			}
 			candidates = append(candidates, candidate)
 		}
-		return candidates, rows.Err()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		if remainingByRegion != nil {
+			for _, candidate := range candidates {
+				remainingByRegion[candidate.Region]--
+			}
+		}
+		return candidates, nil
 	}
 
 	proxies := make([]FreeProxyCandidate, 0, limit)
@@ -2567,8 +2675,14 @@ func (s *Store) RecordFreeProxyFailureStageContext(
 		errorCode == "vinted_401" ||
 		errorCode == "vinted_403" ||
 		errorCode == "vinted_429"
-	globalTransportFailure := errorCode == "proxy_handshake" || errorCode == "invalid_config"
-	regionalTransportFailure := errorCode == "connect" ||
+	// SOCKS/CONNECT errors can describe an unreachable destination or a
+	// transient connection reset, even while the same exit serves other
+	// regions. Only an explicit proxy authentication rejection or invalid
+	// configuration is sufficient evidence for an immediate global ban.
+	globalTransportFailure := errorCode == "invalid_config" ||
+		(errorCode == "proxy_handshake" && statusCode == 407)
+	regionalTransportFailure := (errorCode == "proxy_handshake" && !globalTransportFailure) ||
+		errorCode == "connect" ||
 		errorCode == "timeout" ||
 		errorCode == "tls" ||
 		errorCode == "transport"
@@ -2586,7 +2700,7 @@ func (s *Store) RecordFreeProxyFailureStageContext(
 				WHERE fp.proxy_url = $1
 				  AND other.region <> $2
 				  AND other.last_failure_at >= NOW() - INTERVAL '15 minutes'
-				  AND other.last_error_code IN ('connect', 'timeout', 'tls', 'transport')
+				  AND other.last_error_code IN ('connect', 'timeout', 'tls', 'transport', 'proxy_handshake')
 			) AND NOT EXISTS (
 				SELECT 1
 				FROM free_proxy_health healthy
@@ -2989,7 +3103,7 @@ func (s *Store) GetActiveMonitors() ([]model.Monitor, error) {
 		JOIN "User" u ON u.id = m."userId"
 		LEFT JOIN proxy_groups pg ON m.proxy_group_id = pg.id
 		LEFT JOIN telegram_connections tc ON tc."userId" = m."userId"
-		WHERE m.status = 'active'`)
+		WHERE m.status = 'active' AND u.banned_at IS NULL`)
 	if err != nil {
 		return nil, err
 	}
@@ -3018,7 +3132,7 @@ func (s *Store) GetMonitorByID(id int) (model.Monitor, error) {
 		JOIN "User" u ON u.id = m."userId"
 		LEFT JOIN proxy_groups pg ON m.proxy_group_id = pg.id
 		LEFT JOIN telegram_connections tc ON tc."userId" = m."userId"
-		WHERE m.id = $1`, id,
+		WHERE m.id = $1 AND u.banned_at IS NULL`, id,
 	).Scan(&m.ID, &m.UserID, &m.Name, &m.Query, &m.TitleOnly, &m.AntiKeywords, &m.QueryDelayMs, &m.QuietHoursEnabled, &m.QuietHoursStartMinute, &m.QuietHoursEndMinute, &m.QuietHoursMode, &m.QuietHoursDelayMs, &m.QuietHoursTimezone, &m.PriceMin, &m.PriceMax, &m.SizeID, &m.CatalogIDs, &m.BrandIDs, &m.ColorIDs, &m.StatusIDs, &m.VideoGamePlatformIDs, &m.VintedExtraParams, &m.Region, &m.AllowedCountries, &m.MinSellerRating, &m.MinSellerRatingCount, &m.Status, &m.DiscordWebhook, &m.WebhookActive, &m.TelegramChatID, &m.TelegramActive, &m.NotificationsEnabled, &m.DedupeMonitorAlerts, &m.TelegramMessageStyle, &m.DiscordMessageStyle, &m.ProxyGroupID, &m.ProxySource, &m.ProxyGroupName, &m.ProxyGroupLimitBytes, &m.ProxyGroupRxBytes, &m.ProxyGroupTxBytes, &m.ProxyGroupResetAt, &m.Proxies)
 	if err != nil {
 		return model.Monitor{}, err

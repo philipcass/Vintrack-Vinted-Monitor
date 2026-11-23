@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -37,17 +38,21 @@ type VintedSession struct {
 }
 
 type CheckoutLink struct {
-	ItemID             int64  `json:"item_id"`
-	SellerID           int64  `json:"seller_id"`
-	TransactionID      int64  `json:"transaction_id"`
-	PurchaseID         string `json:"purchase_id,omitempty"`
-	CheckoutURL        string `json:"checkout_url,omitempty"`
-	PaymentURL         string `json:"payment_url,omitempty"`
-	Domain             string `json:"domain,omitempty"`
-	Status             string `json:"status"`
-	CreatedAt          string `json:"created_at"`
-	PreferencesKey     string `json:"preferences_key,omitempty"`
-	AutoCheckoutReason string `json:"auto_checkout_reason,omitempty"`
+	ItemID                int64  `json:"item_id"`
+	SellerID              int64  `json:"seller_id"`
+	TransactionID         int64  `json:"transaction_id"`
+	PurchaseID            string `json:"purchase_id,omitempty"`
+	CheckoutURL           string `json:"checkout_url,omitempty"`
+	PaymentURL            string `json:"payment_url,omitempty"`
+	Domain                string `json:"domain,omitempty"`
+	Status                string `json:"status"`
+	CreatedAt             string `json:"created_at"`
+	PreferencesKey        string `json:"preferences_key,omitempty"`
+	AutoCheckoutReason    string `json:"auto_checkout_reason,omitempty"`
+	ServerContextRejected bool   `json:"server_context_rejected,omitempty"`
+	// RateLimited reports a 429 from Vinted during this run. It is a signal
+	// for the caller only and is never stored or returned.
+	RateLimited bool `json:"-"`
 }
 
 type BrowserSyncRequest struct {
@@ -73,9 +78,11 @@ type BrowserLink struct {
 }
 
 type Manager struct {
-	redis *redis.Client
-	ctx   context.Context
-	store *persistentStore
+	redis               *redis.Client
+	ctx                 context.Context
+	store               *persistentStore
+	cipher              *tokenCipher
+	checkoutClaimsReady atomic.Bool
 }
 
 func NewManager(redisAddr, redisPassword, databaseURL, encryptionKey string) (*Manager, error) {
@@ -112,8 +119,17 @@ func NewManager(redisAddr, redisPassword, databaseURL, encryptionKey string) (*M
 	}
 
 	manager := &Manager{redis: client, ctx: ctx, store: store}
+	// Short-lived Redis handoffs use the same key as durable session rows.
+	if store != nil {
+		manager.cipher = store.cipher
+	} else if encryptionKey != "" {
+		manager.cipher, _ = newTokenCipher(encryptionKey)
+	}
 	if manager.store != nil {
 		manager.migrateCachedSessionsToStore()
+		if err := manager.migrateCheckoutPaymentClaims(); err != nil {
+			log.Printf("[checkout] durable payment migration unavailable; automatic payment disabled")
+		}
 	}
 
 	return manager, nil
@@ -124,6 +140,14 @@ func (m *Manager) FeatureAccess(userID string, feature string) (FeatureAccess, e
 		return FeatureAccess{Reason: "disabled"}, nil
 	}
 	return m.store.FeatureAccess(m.ctx, userID, feature)
+}
+
+// Check durable membership even when the session or browser token is cached.
+func (m *Manager) UserAllowed(userID string) (bool, error) {
+	if m.store == nil {
+		return true, nil
+	}
+	return m.store.UserAllowed(m.ctx, userID)
 }
 
 func (m *Manager) CheckoutConsentAccepted(userID string) (bool, error) {
@@ -183,6 +207,13 @@ func (m *Manager) migrateCachedSessionsToStore() {
 }
 
 func (m *Manager) Store(sess VintedSession) error {
+	allowed, err := m.UserAllowed(sess.UserID)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return fmt.Errorf("member access denied")
+	}
 	if m.store != nil {
 		if err := m.store.Save(m.ctx, sess); err != nil {
 			return err
@@ -192,7 +223,29 @@ func (m *Manager) Store(sess VintedSession) error {
 	return m.cacheSession(sess)
 }
 
+// StoreIfCurrent writes updated only while the stored session is still the one
+// the caller started from. A session is written as a whole, so a write based on
+// an older read would otherwise undo a token the member synced in the meantime
+// or bring back an account they have just unlinked.
+//
+// The check and the write are separate steps; this narrows the window from the
+// duration of the caller's work to the time between them.
+func (m *Manager) StoreIfCurrent(before VintedSession, updated VintedSession) (bool, error) {
+	latest, err := m.Get(before.UserID)
+	if err != nil {
+		return false, err
+	}
+	if latest == nil || latest.AccessToken != before.AccessToken || latest.LinkedAt != before.LinkedAt {
+		return false, nil
+	}
+	return true, m.Store(updated)
+}
+
 func (m *Manager) Get(userID string) (*VintedSession, error) {
+	allowed, err := m.UserAllowed(userID)
+	if err != nil || !allowed {
+		return nil, err
+	}
 	sess, err := m.getCached(userID)
 	if err != nil {
 		return nil, err
@@ -453,6 +506,10 @@ func (m *Manager) GetBrowserSyncRequest(code string) (*BrowserSyncRequest, error
 	if err := json.Unmarshal(data, &req); err != nil {
 		return nil, err
 	}
+	allowed, err := m.UserAllowed(req.UserID)
+	if err != nil || !allowed {
+		return nil, err
+	}
 
 	return &req, nil
 }
@@ -534,37 +591,32 @@ func (m *Manager) cacheBrowserLink(link BrowserLink) error {
 }
 
 func (m *Manager) GetBrowserLinkByToken(token string) (*BrowserLink, error) {
-	data, err := m.redis.Get(m.ctx, m.browserLinkTokenKey(token)).Bytes()
-	if err != nil && err != redis.Nil {
-		return nil, err
-	}
-	if err == nil {
-		var link BrowserLink
-		if err := json.Unmarshal(data, &link); err != nil {
+	// Durable revocation wins over a Redis entry, including after unbanning.
+	if m.store != nil {
+		link, err := m.store.GetBrowserLinkByTokenHash(m.ctx, browserLinkTokenHash(token))
+		if err != nil || link == nil {
 			return nil, err
 		}
-		if m.store != nil {
-			link.Persistent = true
-			if err := m.store.SaveBrowserLink(m.ctx, browserLinkTokenHash(token), link); err != nil {
-				return nil, err
-			}
+		allowed, err := m.UserAllowed(link.UserID)
+		if err != nil || !allowed {
+			return nil, err
 		}
-		return &link, nil
+		link.Token = token
+		link.ExpiresAt = time.Now().UTC().Add(180 * 24 * time.Hour).Format(time.RFC3339)
+		return link, nil
 	}
-
-	if m.store == nil {
+	data, err := m.redis.Get(m.ctx, m.browserLinkTokenKey(token)).Bytes()
+	if err == redis.Nil {
 		return nil, nil
 	}
-	link, err := m.store.GetBrowserLinkByTokenHash(m.ctx, browserLinkTokenHash(token))
-	if err != nil || link == nil {
-		return link, err
+	if err != nil {
+		return nil, err
 	}
-	link.Token = token
-	link.ExpiresAt = time.Now().UTC().Add(180 * 24 * time.Hour).Format(time.RFC3339)
-	if err := m.cacheBrowserLink(*link); err != nil {
-		log.Printf("[session] failed to cache durable browser link for user %s: %v", link.UserID, err)
+	var link BrowserLink
+	if err := json.Unmarshal(data, &link); err != nil {
+		return nil, err
 	}
-	return link, nil
+	return &link, nil
 }
 
 func (m *Manager) TouchBrowserLink(token string) error {
@@ -609,50 +661,102 @@ func (m *Manager) DeleteBrowserLink(userID string) error {
 	return m.redis.Del(m.ctx, keys...).Err()
 }
 
-func (m *Manager) StartKeepAlive(validateFn func(sess *VintedSession) bool) {
+// KeepAliveOutcome is what one keep-alive validation learned about a session.
+type KeepAliveOutcome int
+
+const (
+	// KeepAliveValid: Vinted accepted the session.
+	KeepAliveValid KeepAliveOutcome = iota
+	// KeepAliveStored: the validator replaced the session itself, for example
+	// after a token refresh. The stored record must be left alone.
+	KeepAliveStored
+	// KeepAliveTransient: the check could not be completed and may be retried.
+	KeepAliveTransient
+	// KeepAliveDeferred: Vinted asked for fewer requests. Nothing is learned
+	// about the session and it is not retried in this round.
+	KeepAliveDeferred
+	// KeepAliveRejected: Vinted rejected the credentials. Retrying the same
+	// credentials cannot succeed.
+	KeepAliveRejected
+	// KeepAliveNeedsBrowserSync: a browser-linked session can only be renewed
+	// by the extension.
+	KeepAliveNeedsBrowserSync
+)
+
+const keepAliveAttempts = 3
+
+func (m *Manager) StartKeepAlive(validateFn func(sess *VintedSession) KeepAliveOutcome) {
 	ticker := time.NewTicker(15 * time.Minute)
 	defer ticker.Stop()
 
 	for range ticker.C {
-		sessions, err := m.GetAllSessions()
-		if err != nil {
-			log.Printf("[keep-alive] error fetching sessions: %v", err)
+		m.RunKeepAlive(validateFn, 5*time.Second)
+	}
+}
+
+// RunKeepAlive performs one keep-alive round over every linked session.
+func (m *Manager) RunKeepAlive(validateFn func(sess *VintedSession) KeepAliveOutcome, retryDelay time.Duration) {
+	sessions, err := m.GetAllSessions()
+	if err != nil {
+		log.Printf("[keep-alive] error fetching sessions: %v", err)
+		return
+	}
+
+	checked := 0
+	for _, listed := range sessions {
+		// The list is a snapshot and earlier sessions can take a long time. By
+		// the time this one is reached the member may have synced a new token
+		// or unlinked the account, so it is read again before use.
+		current, err := m.Get(listed.UserID)
+		if err != nil || current == nil {
 			continue
 		}
+		if current.Status != "active" && current.Status != "degraded" {
+			continue
+		}
+		checked++
 
-		for _, sess := range sessions {
-			if sess.Status != "active" && sess.Status != "degraded" {
-				continue
+		outcome := KeepAliveTransient
+		for attempt := 1; attempt <= keepAliveAttempts; attempt++ {
+			candidate := *current
+			outcome = validateFn(&candidate)
+			if outcome != KeepAliveTransient {
+				break
 			}
-
-			valid := false
-			for attempt := 1; attempt <= 3; attempt++ {
-				if validateFn(&sess) {
-					valid = true
-					break
-				}
-				if attempt < 3 {
-					log.Printf("[keep-alive] validation attempt %d/3 failed for user %s, retrying...", attempt, sess.UserID)
-					time.Sleep(5 * time.Second)
-				}
-			}
-
-			if valid {
-				now := time.Now().UTC().Format(time.RFC3339)
-				sess.LastCheck = now
-				sess.LastValidAt = now
-				sess.Status = "active"
-				sess.InvalidReason = ""
-			} else {
-				log.Printf("[keep-alive] session degraded for user %s (@%s) after 3 attempts", sess.UserID, sess.VintedName)
-				sess.Status = "degraded"
-				sess.InvalidReason = "keep_alive_validation_failed"
-			}
-			if err := m.Store(sess); err != nil {
-				log.Printf("[keep-alive] failed to update session for %s: %v", sess.UserID, err)
+			if attempt < keepAliveAttempts {
+				log.Printf("[keep-alive] validation attempt %d/%d failed for user %s, retrying...", attempt, keepAliveAttempts, current.UserID)
+				time.Sleep(retryDelay)
 			}
 		}
 
-		log.Printf("[keep-alive] checked %d sessions", len(sessions))
+		updated := *current
+		now := time.Now().UTC().Format(time.RFC3339)
+		switch outcome {
+		case KeepAliveStored, KeepAliveDeferred:
+			continue
+		case KeepAliveValid:
+			updated.LastCheck = now
+			updated.LastValidAt = now
+			updated.Status = "active"
+			updated.InvalidReason = ""
+		case KeepAliveNeedsBrowserSync:
+			log.Printf("[keep-alive] session for user %s needs a browser sync", current.UserID)
+			updated.LastCheck = now
+			updated.Status = "needs_browser_sync"
+			updated.InvalidReason = "browser_session_validation_failed"
+		default:
+			log.Printf("[keep-alive] session degraded for user %s (@%s)", current.UserID, current.VintedName)
+			updated.LastCheck = now
+			updated.Status = "degraded"
+			updated.InvalidReason = "keep_alive_validation_failed"
+		}
+		stored, err := m.StoreIfCurrent(*current, updated)
+		if err != nil {
+			log.Printf("[keep-alive] failed to update session for %s: %v", current.UserID, err)
+		} else if !stored {
+			log.Printf("[keep-alive] session for user %s changed during validation; result discarded", current.UserID)
+		}
 	}
+
+	log.Printf("[keep-alive] checked %d sessions", checked)
 }

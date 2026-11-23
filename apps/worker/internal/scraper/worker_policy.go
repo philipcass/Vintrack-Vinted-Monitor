@@ -43,12 +43,11 @@ func (e *Engine) applyWorkerPolicy(policy workerPolicy) {
 func (e *Engine) applyFreeProxyPacingPolicy(freePolicy freeProxyPacingPolicy) {
 	e.freePacersMu.Lock()
 	e.freePacingPolicy = freePolicy
+	e.freeProxyAdmission.setRate(freePolicy.MaxRequestsPerProxySecond)
 	for region, pacer := range e.freePacers {
 		limited := e.freeProxy != nil && e.freeProxy.Snapshot(region).State == "limited"
 		policy := freePolicy.forPool(region, limited)
-		pacer.mu.Lock()
-		pacer.policy = policy
-		pacer.mu.Unlock()
+		pacer.applyPolicy(policy)
 		if !policy.applies(region) {
 			delete(e.freePacers, region)
 		}

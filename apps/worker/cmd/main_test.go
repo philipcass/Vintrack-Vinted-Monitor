@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"vintrack-worker/internal/database"
+	"vintrack-worker/internal/model"
 	"vintrack-worker/internal/proxy"
 	"vintrack-worker/internal/scraper"
 )
@@ -67,6 +68,22 @@ func TestFreeProxyValidationTimeout(t *testing.T) {
 				t.Fatalf("freeProxyValidationTimeout(%d) = %s, want %s", test.maxLatencyMs, got, test.want)
 			}
 		})
+	}
+}
+
+func TestDefaultFreeProxyStarterRegionsIncludeTheUnitedStates(t *testing.T) {
+	regions := configuredFreeProxyRegions(defaultFreeProxyStarterRegions)
+	if want := []string{"de", "fr", "it", "es", "nl", "be", "at", "us"}; !reflect.DeepEqual(regions, want) {
+		t.Fatalf("default starter regions = %v, want %v", regions, want)
+	}
+	for _, region := range regions {
+		// An unknown code would silently be validated against the German market.
+		if domain := model.RegionDomain(region); region != "de" && domain == model.RegionDomain("") {
+			t.Errorf("starter region %q has no marketplace domain", region)
+		}
+	}
+	if got := model.RegionDomain("us"); got != "www.vinted.com" {
+		t.Errorf("US starter proxies would be validated against %q", got)
 	}
 }
 
@@ -253,7 +270,7 @@ func TestFreeProxyRegionWorkClassPrioritizesReadinessBeforeReserve(t *testing.T)
 		want   freeProxyRegionWorkClass
 	}{
 		{name: "used recovery", active: 8, target: 100, used: true, want: freeProxyRegionWorkRecovery},
-		{name: "idle recovery", active: 0, target: 10, used: false, want: freeProxyRegionWorkRecovery},
+		{name: "idle recovery", active: 0, target: 10, used: false, want: freeProxyRegionWorkIdle},
 		{name: "used keepalive", active: 50, target: 50, used: true, want: freeProxyRegionWorkKeepalive},
 		{name: "reserve refill", active: 13, target: 100, used: true, want: freeProxyRegionWorkKeepalive},
 		{name: "idle maintenance", active: 10, target: 10, want: freeProxyRegionWorkIdle},
@@ -273,6 +290,23 @@ func TestFreeProxyRegionWorkClassPrioritizesReadinessBeforeReserve(t *testing.T)
 				)
 			}
 		})
+	}
+}
+
+func TestFreeProxyColdUnusedRegionsKeepBackgroundBudget(t *testing.T) {
+	groups := [3][]string{}
+	for index := range 13 {
+		used := index < 11
+		active := 0
+		if index >= 6 && used {
+			active = 20
+		}
+		class := freeProxyRegionWorkClassFor(active, 50, 10, used)
+		groups[class] = append(groups[class], fmt.Sprintf("budget-region-%d", index))
+	}
+	recovery, keepalive, idle := freeProxyWaveSlotsForRegions(64, 12, groups)
+	if idle == 0 || idle > 8 || recovery <= keepalive || recovery+keepalive+idle != 64 {
+		t.Fatalf("cold unused regions consumed live recovery budget: recovery=%d keepalive=%d idle=%d", recovery, keepalive, idle)
 	}
 }
 
@@ -655,6 +689,7 @@ func TestFreeProxySourcePrefersKnownURLProvider(t *testing.T) {
 		databaySOCKS4ListURL:                   "databay:socks4",
 		databaySOCKS5ListURL:                   "databay:socks5",
 		monosansProxyListURL:                   "monosans",
+		verifiedHTTPSListURL:                   "proxy-scraper:https",
 	}
 
 	for importURL, want := range tests {
