@@ -1,6 +1,7 @@
 package scraper
 
 import (
+	"fmt"
 	"net/http/httptest"
 	"reflect"
 	"testing"
@@ -10,11 +11,64 @@ import (
 )
 
 func TestFreeProxyMonitorNeverAutoStopsForTransientPoolFailures(t *testing.T) {
-	if shouldAutoStopMonitor("free", 10_000, 20) {
+	if shouldAutoStopMonitor("free", 10_000, 20, 24*time.Hour, time.Hour) {
 		t.Fatal("free proxy monitor should remain active while the shared pool recovers")
 	}
-	if !shouldAutoStopMonitor("server", 20, 20) {
+	if !shouldAutoStopMonitor("server", 20, 20, time.Hour, time.Hour) {
 		t.Fatal("non-free monitor should retain the configured auto-stop behavior")
+	}
+}
+
+func TestMonitorAutoStopRequiresErrorCountAndDuration(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		proxySource       string
+		consecutiveErrors int
+		maximum           int
+		failingFor        time.Duration
+		minFailing        time.Duration
+		want              bool
+	}{
+		{"fast monitor reaches count during short outage", "server", 20, 20, 4 * time.Minute, time.Hour, false},
+		{"fast monitor survives reported outage", "server", 198, 20, 33 * time.Minute, time.Hour, false},
+		{"slow monitor survives reported outage", "server", 17, 20, 33 * time.Minute, time.Hour, false},
+		{"just below duration threshold", "server", 400, 20, time.Hour - time.Nanosecond, time.Hour, false},
+		{"both thresholds reached exactly", "server", 20, 20, time.Hour, time.Hour, true},
+		{"both thresholds exceeded", "server", 400, 20, 61 * time.Minute, time.Hour, true},
+		{"duration alone is insufficient", "server", 19, 20, 2 * time.Hour, time.Hour, false},
+		{"custom proxy group uses both thresholds", "group", 20, 20, time.Hour, time.Hour, true},
+		{"custom proxy group survives short outage", "group", 20, 20, 4 * time.Minute, time.Hour, false},
+		{"zero duration retains count-only behavior", "server", 20, 20, 0, 0, true},
+		{"zero duration still requires error count", "server", 19, 20, time.Hour, 0, false},
+		{"zero error limit disables auto-stop", "server", 400, 0, 2 * time.Hour, time.Hour, false},
+		{"negative error limit disables auto-stop", "server", 400, -1, 2 * time.Hour, time.Hour, false},
+		{"free proxies remain exempt with zero duration", "free", 10_000, 20, 24 * time.Hour, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := shouldAutoStopMonitor(tc.proxySource, tc.consecutiveErrors, tc.maximum, tc.failingFor, tc.minFailing)
+			if got != tc.want {
+				t.Fatalf("shouldAutoStopMonitor() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAdmissionPacingDoesNotReportPoolUnavailable(t *testing.T) {
+	admissionWait := fmt.Errorf("admission delayed: %w", &proxyPoolWaitError{
+		ErrorCode:  proxyAdmissionWaitErrorCode,
+		ProxyLabel: "free",
+	})
+	if waitErr, unavailable := unavailableProxyPoolWait(admissionWait); unavailable || waitErr != nil {
+		t.Fatalf("normal admission pacing classified as unavailable: %#v", waitErr)
+	}
+
+	quarantineWait := fmt.Errorf("pool exhausted: %w", &proxyPoolWaitError{
+		ErrorCode:  proxyErrorVintedRateLimited,
+		ProxyLabel: "198.51.100.10:8080",
+	})
+	waitErr, unavailable := unavailableProxyPoolWait(quarantineWait)
+	if !unavailable || waitErr == nil || waitErr.ErrorCode != proxyErrorVintedRateLimited {
+		t.Fatalf("exhausted pool was not classified as unavailable: %#v", waitErr)
 	}
 }
 
@@ -296,7 +350,7 @@ func TestMarkInitialBaselineOnlyRecordsSeenIDs(t *testing.T) {
 }
 
 func TestInitialQueryTrackingKeepsFreshStartsMuted(t *testing.T) {
-	initialized, resumeQueries := initialQueryTracking(2, false)
+	initialized, resumeQueries := initialQueryTracking(make([]catalogBaseline, 2))
 	for index := range initialized {
 		if initialized[index] || resumeQueries[index] {
 			t.Fatalf("query %d unexpectedly initialized for a fresh start", index)
@@ -304,8 +358,8 @@ func TestInitialQueryTrackingKeepsFreshStartsMuted(t *testing.T) {
 	}
 }
 
-func TestInitialQueryTrackingResumesQuietHoursWithoutInitialMute(t *testing.T) {
-	initialized, resumeQueries := initialQueryTracking(2, true)
+func TestInitialQueryTrackingResumesPersistedQueriesWithoutInitialMute(t *testing.T) {
+	initialized, resumeQueries := initialQueryTracking([]catalogBaseline{{itemID: 1000}, {itemID: 2000}})
 	for index := range initialized {
 		if !initialized[index] || !resumeQueries[index] {
 			t.Fatalf("query %d did not resume in notification mode", index)
@@ -317,6 +371,13 @@ func TestInitialQueryTrackingResumesQuietHoursWithoutInitialMute(t *testing.T) {
 	processItems := filterNewItems(items, newMap)
 	if len(processItems) != 1 || processItems[0].ID != 2 {
 		t.Fatalf("resume scan items = %#v, want only unseen item 2", processItems)
+	}
+}
+
+func TestInitialQueryTrackingMutesOnlyQueriesMissingDurableBaseline(t *testing.T) {
+	initialized, resumeQueries := initialQueryTracking([]catalogBaseline{{itemID: 1000}, {}})
+	if !initialized[0] || !resumeQueries[0] || initialized[1] || resumeQueries[1] {
+		t.Fatalf("initialized=%v resume=%v, want [true false] for both", initialized, resumeQueries)
 	}
 }
 
