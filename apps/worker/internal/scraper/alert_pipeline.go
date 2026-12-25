@@ -41,11 +41,9 @@ type enrichmentJob struct {
 }
 
 func sellerHedgeAllowed(job enrichmentJob) bool {
-	// Public proxies are already shared by catalog traffic. Hedging seller
-	// lookups through them doubles request pressure precisely when the pool is
-	// slow or rate-limited, which turns a short slowdown into a 429/timeout
-	// storm. Private/server proxy groups retain the latency hedge.
-	return !job.backgroundOnly && job.proxySource != "free"
+	// Shared public exits hedge too, but later and within a budget owned by
+	// their enricher, so a slow pool cannot turn into a 429/timeout storm.
+	return !job.backgroundOnly
 }
 
 // persistsPastDeadline reports whether a claimed job must still be saved when
@@ -99,6 +97,7 @@ func (e *Engine) startPipelines() {
 		e.jobsWG.Add(1)
 		go e.alertDeliveryWorker()
 	}
+	logWebPushConfiguration()
 	e.jobsWG.Add(1)
 	go e.alertDeliveryCoordinator()
 	e.jobsWG.Add(1)
@@ -348,19 +347,11 @@ func (e *Engine) deliverAlert(job alertJob) {
 	default:
 	}
 
-	notificationsEnabled := e.monitorNotificationsEnabled(job.monitor)
-	configuredDiscord, configuredTelegram := effectiveExternalAlerts(
-		job.monitor,
-		notificationsEnabled,
-	)
-	hasDiscord := job.deliverExternal && configuredDiscord
-	hasTelegram := job.deliverExternal && configuredTelegram
-
 	if !job.deliverExternal {
 		return
 	}
-
-	if !hasDiscord && !hasTelegram {
+	channels := effectiveExternalAlerts(job.monitor, e.monitorNotificationsEnabled(job.monitor))
+	if !channels.any() {
 		return
 	}
 
@@ -380,12 +371,7 @@ func (e *Engine) deliverAlert(job alertJob) {
 			DiscordStyle: discordStyle, Item: &job.item,
 		},
 	}
-	if hasDiscord {
-		request.DiscordTarget = job.monitor.DiscordWebhook.String
-	}
-	if hasTelegram {
-		request.TelegramTarget = job.monitor.TelegramChatID.String
-	}
+	channels.applyTo(&request, job.monitor)
 	// The enqueue is the point where an alert becomes durable, so failing it
 	// means the alert never existed. Budget generously against the two-minute
 	// deadline instead of racing it: a tight budget turned every moment of
@@ -436,8 +422,8 @@ func (e *Engine) enqueueStatusNotification(
 	if !e.monitorNotificationsEnabled(monitor) {
 		return
 	}
-	discordEnabled, telegramEnabled := effectiveExternalAlerts(monitor, true)
-	if !discordEnabled && !telegramEnabled {
+	channels := effectiveExternalAlerts(monitor, true)
+	if !channels.any() {
 		return
 	}
 	request := model.AlertNotificationRequest{
@@ -448,12 +434,7 @@ func (e *Engine) enqueueStatusNotification(
 			Version: 1, Kind: kind, MonitorName: monitor.Name, Title: title, Message: message,
 		},
 	}
-	if discordEnabled {
-		request.DiscordTarget = monitor.DiscordWebhook.String
-	}
-	if telegramEnabled {
-		request.TelegramTarget = monitor.TelegramChatID.String
-	}
+	channels.applyTo(&request, monitor)
 	ctx, cancel := context.WithTimeout(e.jobsCtx, 5*time.Second)
 	defer cancel()
 	if _, err := e.db.EnqueueAlertNotification(ctx, request); err != nil {
@@ -473,8 +454,8 @@ func (e *Engine) enqueueProxyIncidentNotification(
 	if !e.monitorNotificationsEnabled(monitor) {
 		return
 	}
-	discordEnabled, telegramEnabled := effectiveExternalAlerts(monitor, true)
-	if !discordEnabled && !telegramEnabled {
+	channels := effectiveExternalAlerts(monitor, true)
+	if !channels.any() {
 		return
 	}
 	request := model.AlertNotificationRequest{
@@ -487,12 +468,7 @@ func (e *Engine) enqueueProxyIncidentNotification(
 			AffectedMonitors: affectedMonitors,
 		},
 	}
-	if discordEnabled {
-		request.DiscordTarget = monitor.DiscordWebhook.String
-	}
-	if telegramEnabled {
-		request.TelegramTarget = monitor.TelegramChatID.String
-	}
+	channels.applyTo(&request, monitor)
 	ctx, cancel := context.WithTimeout(e.jobsCtx, 5*time.Second)
 	defer cancel()
 	if _, err := e.db.EnqueueAlertNotification(ctx, request); err != nil {
@@ -640,6 +616,10 @@ func (e *Engine) enrichAndPersist(job enrichmentJob) {
 		job.item.SellerRating = info.RatingStars
 		job.item.SellerRatingCount = info.RatingCount
 		job.item.SellerRatingAvailable = info.RatingAvailable
+		// Seller history can add a risk hint the catalog page could not.
+		if job.monitor.MarketSignalsEnabled {
+			applyRiskSignals(&job.item)
+		}
 	}
 
 	strictDataAvailable := (!hasCountryFilter(job.monitor.AllowedCountries) || strings.TrimSpace(job.item.Location) != "") &&
@@ -808,18 +788,41 @@ func (e *Engine) recordStaleItemAlert(job alertJob, reason string) {
 	})
 }
 
-func configuredExternalAlerts(monitor model.Monitor) (bool, bool) {
-	hasDiscord := monitor.WebhookActive && monitor.DiscordWebhook.Valid && monitor.DiscordWebhook.String != ""
-	hasTelegram := monitor.TelegramActive && monitor.TelegramChatID.Valid && monitor.TelegramChatID.String != ""
-	return hasDiscord, hasTelegram
+// alertChannels lists the external destinations a monitor alert goes to.
+type alertChannels struct {
+	discord  bool
+	telegram bool
+	push     bool
+}
+
+func (c alertChannels) any() bool { return c.discord || c.telegram || c.push }
+
+func (c alertChannels) applyTo(request *model.AlertNotificationRequest, monitor model.Monitor) {
+	if c.discord {
+		request.DiscordTarget = monitor.DiscordWebhook.String
+	}
+	if c.telegram {
+		request.TelegramTarget = monitor.TelegramChatID.String
+	}
+	if c.push {
+		request.PushTarget = monitor.UserID
+	}
+}
+
+func configuredExternalAlerts(monitor model.Monitor) alertChannels {
+	return alertChannels{
+		discord:  monitor.WebhookActive && monitor.DiscordWebhook.Valid && monitor.DiscordWebhook.String != "",
+		telegram: monitor.TelegramActive && monitor.TelegramChatID.Valid && monitor.TelegramChatID.String != "",
+		push:     monitor.PushActive && monitor.PushDevices && monitor.UserID != "",
+	}
 }
 
 func effectiveExternalAlerts(
 	monitor model.Monitor,
 	notificationsEnabled bool,
-) (bool, bool) {
+) alertChannels {
 	if !notificationsEnabled {
-		return false, false
+		return alertChannels{}
 	}
 	return configuredExternalAlerts(monitor)
 }
@@ -829,10 +832,9 @@ func detectedItemAlertPlan(
 	strictSellerGate bool,
 	notificationsEnabled bool,
 ) (bool, bool) {
-	hasDiscord, hasTelegram := configuredExternalAlerts(monitor)
 	publishNow := !strictSellerGate
 	alertAfterEnrich :=
-		strictSellerGate || (notificationsEnabled && (hasDiscord || hasTelegram))
+		strictSellerGate || (notificationsEnabled && configuredExternalAlerts(monitor).any())
 	return publishNow, alertAfterEnrich
 }
 

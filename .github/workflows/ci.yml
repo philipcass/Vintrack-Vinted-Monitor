@@ -35,7 +35,7 @@ jobs:
 
       - name: Detect changed components
         id: filter
-        uses: dorny/paths-filter@v4
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
         with:
           base: ${{ github.ref }}
           filters: |
@@ -188,8 +188,12 @@ jobs:
         include:
           - suite: public
             script: test:e2e
-          - suite: dashboard
+          - suite: dashboard-chromium
             script: test:e2e:dashboard
+            dashboard_projects: chromium
+          - suite: dashboard-mobile
+            script: test:e2e:dashboard
+            dashboard_projects: mobile-chrome
           - suite: own-proxy
             script: test:e2e:own-proxy
 
@@ -258,6 +262,8 @@ jobs:
         run: npx playwright install --with-deps chromium
 
       - name: Run ${{ matrix.suite }} e2e tests
+        env:
+          DASHBOARD_E2E_PROJECTS: ${{ matrix.dashboard_projects }}
         run: npm run ${{ matrix.script }}
 
       - name: Upload Playwright diagnostics
@@ -371,8 +377,9 @@ jobs:
       - name: Test durable catalog baselines across worker restarts
         env:
           MONITOR_ITEM_INTEGRATION_DATABASE_URL: postgresql://postgres:vintrack_test@localhost:5432/vintrack_worker_test?sslmode=disable
+          ALERT_OUTBOX_INTEGRATION_DATABASE_URL: postgresql://postgres:vintrack_test@localhost:5432/vintrack_worker_test?sslmode=disable
           REDIS_INTEGRATION_ADDR: localhost:6379
-        run: go test -race ./internal/database ./internal/scraper -run '^Test(MonitorCatalogBaselines|MonitorTaskRejectsHistoricalCatalogPages|MonitorTaskKeepsMutedBaselineAfterRestart|MonitorTaskRetriesBaselinePersistence)$' -count=1
+        run: go test -race ./internal/database ./internal/scraper -run '^Test(MonitorCatalogBaselines|MonitorTaskRejectsHistoricalCatalogPages|MonitorTaskKeepsMutedBaselineAfterRestart|MonitorTaskRetriesBaselinePersistence|SaveItemPersistsMarketEstimateAndRiskSignals|MarketListingsSurviveARestartAndStayBounded|DisableDeadAlertDestination)$' -count=1
 
   vinted-service-tests:
     name: Go Tests (apps/vinted-service)

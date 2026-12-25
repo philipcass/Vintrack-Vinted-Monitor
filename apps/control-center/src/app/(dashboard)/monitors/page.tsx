@@ -12,6 +12,7 @@ import {
 import { getBannedSellerIds, visibleSellerWhere } from "@/lib/seller-bans";
 import { getFreeProxyPoolHealth } from "@/lib/free-proxy-health";
 import { getFeatureAccessForUser } from "@/lib/features.server";
+import { isMarketSignalsAvailable } from "@/lib/market-signals.server";
 import { normalizeMonitorOnboardingStatus } from "@/lib/monitor-presets";
 import { normalizeNotificationMessageStyle } from "@/lib/notification-message-style";
 import { getMemberGithubRewardStatus } from "@/lib/github-rewards.server";
@@ -32,6 +33,7 @@ export default async function MonitorsPage() {
         effectiveMonitorLimits,
         ownProxyPauses,
         freePoolAccess,
+        marketSignalsAvailable,
     ] = await Promise.all([
         db.monitors.findMany({
             where: { userId: session.user.id },
@@ -45,6 +47,7 @@ export default async function MonitorsPage() {
             select: {
                 role: true,
                 dedupe_monitor_alerts: true,
+                market_signals_enabled: true,
                 telegram_message_style: true,
                 discord_message_style: true,
                 monitor_onboarding_status: true,
@@ -73,6 +76,7 @@ export default async function MonitorsPage() {
             select: { metadata: true },
         }),
         getFeatureAccessForUser("free_proxy_pool", session.user.id),
+        isMarketSignalsAvailable(session.user.id),
     ]);
     const ownPausedIds =
         (ownProxyPauses?.metadata as { pausedMonitorIds?: number[] } | null)
@@ -146,9 +150,15 @@ export default async function MonitorsPage() {
             allowed_countries: m.allowed_countries ?? null,
             min_seller_rating: m.min_seller_rating ?? null,
             min_seller_rating_count: m.min_seller_rating_count ?? null,
+            min_deal_percent: marketSignalsAvailable
+                ? (m.min_deal_percent ?? null)
+                : null,
             discord_webhook: m.discord_webhook ?? null,
             webhook_active: m.webhook_active ?? true,
             telegram_active: m.telegram_active ?? false,
+            webhook_disabled: m.webhook_disabled_at !== null,
+            telegram_disabled: m.telegram_disabled_at !== null,
+            push_active: m.push_active,
             notifications_enabled: m.notifications_enabled ?? true,
             proxy_source: m.proxy_source ?? "server",
             proxy_group_name: m.proxy_group?.name ?? null,
@@ -254,9 +264,13 @@ export default async function MonitorsPage() {
 
     const showRewardAnnouncement = Boolean(
         githubRewards.policy.announcementEnabled &&
-            !githubRewards.prompt &&
-            !announcementRecord?.shown_at,
+        !githubRewards.prompt &&
+        !announcementRecord?.shown_at,
     );
+
+    const pushDeviceCount = await db.push_subscriptions.count({
+        where: { userId: session.user.id },
+    });
 
     return (
         <div className="space-y-5">
@@ -280,6 +294,7 @@ export default async function MonitorsPage() {
                 pausedMonitors={pausedMonitors}
             />
             <DashboardClient
+                initialPushDeviceCount={pushDeviceCount}
                 firstAlertStarEnabled={
                     !githubRewards.prompt && !showRewardAnnouncement
                 }
@@ -288,6 +303,10 @@ export default async function MonitorsPage() {
                 userName={session.user.name || "User"}
                 initialDedupeMonitorAlerts={
                     userSettings?.dedupe_monitor_alerts ?? false
+                }
+                marketSignalsAvailable={marketSignalsAvailable}
+                initialMarketSignalsEnabled={
+                    userSettings?.market_signals_enabled ?? false
                 }
                 initialTelegramMessageStyle={normalizeNotificationMessageStyle(
                     userSettings?.telegram_message_style,

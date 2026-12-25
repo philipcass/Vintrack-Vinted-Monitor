@@ -5,6 +5,7 @@ const testFiles = [
     "discord-webhooks.spec.ts",
     "first-alert-star.spec.ts",
     "guides.spec.ts",
+    "changelog.spec.ts",
     "proxy-validation.spec.ts",
     "account-updates.spec.ts",
     "account-automations.spec.ts",
@@ -12,6 +13,7 @@ const testFiles = [
     "extension-inline.spec.ts",
     "control-center-ux.spec.ts",
     "feed.spec.ts",
+    "finance.spec.ts",
     "admin.spec.ts",
     "member-bans.spec.ts",
     "announcement.spec.ts",
@@ -30,7 +32,13 @@ const env = {
 delete env.FORCE_COLOR;
 
 // Both projects mutate the same monitor fixtures. Reseed before each browser.
-for (const project of ["chromium", "mobile-chrome"]) {
+// CI runs each project in its own job (and database) via DASHBOARD_E2E_PROJECTS.
+const projects = (process.env.DASHBOARD_E2E_PROJECTS || "chromium,mobile-chrome")
+    .split(",")
+    .map((project) => project.trim())
+    .filter(Boolean);
+
+for (const project of projects) {
     const result = spawnSync(
         process.execPath,
         [

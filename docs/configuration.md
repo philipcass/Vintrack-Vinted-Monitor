@@ -60,6 +60,10 @@ command behind your own reverse proxy and forward it to `127.0.0.1:3000`.
 `make setup` writes both values for either case, and `make config-check`
 reports a `VINTRACK_SITE_ADDRESS` that does not match the `AUTH_URL` hostname.
 
+Members can install the dashboard on their phone's home screen. Browsers only
+offer this on HTTPS origins (or `localhost`), so an instance behind plain HTTP
+works in the browser but cannot be installed as an app.
+
 Search indexing is disabled by default so self-hosted instances do not compete
 with identical marketing content accidentally. Enable `SEO_INDEXING_ENABLED`
 only for a deliberately public deployment with a valid `AUTH_URL`.
@@ -175,7 +179,7 @@ persistent data.
 ## Browser extension
 
 ```env
-BROWSER_EXTENSION_LATEST_VERSION=0.4.5
+BROWSER_EXTENSION_LATEST_VERSION=0.4.6
 BROWSER_EXTENSION_MIN_VERSION=0.2.1
 BROWSER_EXTENSION_FIREFOX_URL=https://addons.mozilla.org/firefox/addon/vintrack-browser-sync/
 ```
@@ -244,6 +248,27 @@ the bot token or a numeric chat ID.
 Users can choose `Rich` or `Compact` item alerts under **Dashboard settings** → **Alerts**.
 Message styles are account-wide but configured independently for Discord and
 Telegram; the default remains `Rich` for both channels.
+
+## App push
+
+App push sends alerts as notifications to devices where members turned it on,
+through the browser's own push service (Apple, Google, Mozilla or Microsoft).
+
+| Variable | Used by | Purpose |
+| --- | --- | --- |
+| `VAPID_PUBLIC_KEY` | control center, worker | Key browsers subscribe with |
+| `VAPID_PRIVATE_KEY` | worker | Signs every push; keep it secret |
+| `VAPID_SUBJECT` | worker | Optional contact for push services; `https://` or `mailto:`. Defaults to `AUTH_URL` when it is HTTPS |
+
+`make init` generates the key pair when both values are empty, and
+`make config-check` verifies that they belong together. Keep them stable:
+new keys invalidate every existing device subscription, and members have to
+turn push on again. Without keys, the App push settings show that push is not
+set up and no push alerts are queued.
+
+Push needs the dashboard on HTTPS. The worker only sends to the push services
+listed above, removes devices whose subscription expired, and treats one
+accepted device as a delivered alert.
 
 ## Proxy sources
 
@@ -394,6 +419,18 @@ Deployment-bound worker settings (discovery, enrichment and latency switches are
 | `CATALOG_HEDGE_DELAY_MS` | `250` | Delay before a secondary attempt |
 | `FREE_PROXY_CATALOG_HEDGE_DELAY_MS` | `900` | Less aggressive hedge delay for public proxies |
 | `CATALOG_MAX_ATTEMPTS` | `5` | Bounded request attempts |
+| `CATALOG_VARIANTS` | `24` | Equivalent spellings used per search (`1`–`24`); `1` turns this off |
+
+Vinted stores the result of a search for about two minutes, so repeating the
+same request does not show new listings sooner. The worker therefore takes turns
+between equivalent spellings of a search, for example with a maximum price of
+150.01 instead of 150, and removes listings above the configured price itself.
+Each spelling has its own stored result, which shortens the wait to about
+5 seconds with 24 spellings and 16 seconds with eight. More spellings make Vinted
+compute more results, so lower the value if requests are refused. After a `403`
+or `429` a monitor uses at most eight spellings for 15 minutes. Once the current
+spelling was fetched, the worker repeats it at most every five seconds, even if
+a monitor has a shorter interval. A longer monitor interval is kept as it is.
 
 Server and custom-proxy monitors auto-stop only when both the error-count and
 failure-duration limits are reached. A successful catalog check resets the

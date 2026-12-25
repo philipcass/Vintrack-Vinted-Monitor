@@ -2,7 +2,10 @@ package model
 
 import (
 	"database/sql"
+	"strings"
 	"time"
+
+	"vintrack-worker/internal/market"
 )
 
 // Runtime successes are sampled to bound database writes. Global transport
@@ -59,8 +62,19 @@ type Monitor struct {
 	WebhookActive         bool
 	TelegramChatID        sql.NullString
 	TelegramActive        bool
-	NotificationsEnabled  bool
-	DedupeMonitorAlerts   bool
+	PushActive            bool
+	// PushDevices is true when the member has at least one push subscription.
+	PushDevices          bool
+	NotificationsEnabled bool
+	DedupeMonitorAlerts  bool
+	// MarketSignalsEnabled is the member's opt-in for market estimates and
+	// risk hints on detected items.
+	MarketSignalsEnabled bool
+	// MinDealPercent limits alerts to listings at least this far below the
+	// market median. AlertWithoutEstimate decides about listings that have no
+	// estimate. Neither removes listings from the feed.
+	MinDealPercent        *int
+	AlertWithoutEstimate  bool
 	TelegramMessageStyle  NotificationMessageStyle
 	DiscordMessageStyle   NotificationMessageStyle
 	BannedSellerIDs       []int64
@@ -116,6 +130,18 @@ var regionCurrencies = map[string]string{
 	"us": "USD",
 }
 
+// IsRegionDomain reports whether host is one of the supported Vinted
+// marketplaces, with or without the www prefix.
+func IsRegionDomain(host string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	for _, domain := range regionDomains {
+		if host == domain || "www."+host == domain {
+			return true
+		}
+	}
+	return false
+}
+
 func RegionDomain(region string) string {
 	if d, ok := regionDomains[region]; ok {
 		return d
@@ -162,6 +188,28 @@ type Item struct {
 	SellerURL             string    `json:"seller_profile_url,omitempty"`
 	CheckoutStartURL      string    `json:"checkout_start_url,omitempty"`
 	FoundAt               time.Time `json:"found_at"`
+	// PriceMinor is the listing price in minor units of Currency; zero when the
+	// catalog amount could not be parsed.
+	PriceMinor int64  `json:"price_minor,omitempty"`
+	Currency   string `json:"currency,omitempty"`
+	// *MarketEstimate is embedded so its fields stay flat in the live-feed and
+	// alert payloads, matching the items table columns.
+	*MarketEstimate
+	// RiskSignals are heuristic hints (RiskSignal* codes). They are never a
+	// verdict about authenticity.
+	RiskSignals []string `json:"risk_signals,omitempty"`
+}
+
+// MarketEstimate summarises the asking prices of comparable listings, already
+// converted to this item's condition. It describes current offers, not sales.
+type MarketEstimate struct {
+	MedianMinor int64            `json:"market_median_minor"`
+	P25Minor    int64            `json:"market_p25_minor"`
+	P75Minor    int64            `json:"market_p75_minor"`
+	SampleSize  int              `json:"market_sample_size"`
+	Confidence  string           `json:"market_confidence"`
+	Deal        bool             `json:"market_deal"`
+	Comparables []market.Example `json:"market_comparables,omitempty"`
 }
 
 type MonitorHealth struct {
@@ -265,6 +313,8 @@ type AlertNotificationRequest struct {
 	DedupeUserItem bool
 	DiscordTarget  string
 	TelegramTarget string
+	// PushTarget is the member ID: push fans out to all of the member's devices.
+	PushTarget string
 }
 
 type AlertDelivery struct {

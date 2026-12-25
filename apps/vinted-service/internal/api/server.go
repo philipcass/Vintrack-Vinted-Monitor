@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -89,6 +90,12 @@ func (s *Server) Start() error {
 	mux.HandleFunc("GET /api/items/liked", s.handleLikedItems)
 	mux.HandleFunc("GET /api/items/favorites", s.handleFavorites)
 	mux.HandleFunc("GET /api/items/wardrobe", s.handleWardrobe)
+	mux.HandleFunc("GET /api/items/relist", s.handleRelistList)
+	mux.HandleFunc("POST /api/items/relist", s.handleRelistStart)
+	mux.HandleFunc("POST /api/items/relist/{id}/retry", s.handleRelistRetry)
+	mux.HandleFunc("DELETE /api/items/relist/{id}", s.handleRelistDiscard)
+	mux.HandleFunc("POST /api/items/relist/{id}/browser/claim", s.handleRelistBrowserClaim)
+	mux.HandleFunc("POST /api/items/relist/{id}/browser/report", s.handleRelistBrowserReport)
 	mux.HandleFunc("GET /api/catalog/brands", s.handleBrandSearch)
 	mux.HandleFunc("POST /api/catalog/brands/resolve", s.handleBrandResolve)
 	mux.HandleFunc("GET /api/catalog/platforms", s.handlePlatformSearch)
@@ -140,12 +147,14 @@ func featureForPath(path string) string {
 	switch {
 	case path == "/api/account/unlink":
 		return ""
-	case strings.HasPrefix(path, "/api/account/"):
+	case strings.HasPrefix(path, "/api/account/"), path == "/api/notifications":
 		return "vinted_account"
 	case path == "/api/items/like" || path == "/api/items/unlike" || path == "/api/items/liked" || path == "/api/items/favorites":
 		return "liked_items"
 	case path == "/api/items/wardrobe":
 		return "your_listings"
+	case path == "/api/items/relist" || strings.HasPrefix(path, "/api/items/relist/"):
+		return "relist_listings"
 	case strings.HasPrefix(path, "/api/messages/"):
 		return "chats"
 	case strings.HasPrefix(path, "/api/offers/"):
@@ -391,9 +400,19 @@ func accessTokenExpired(token string) bool {
 }
 
 func accessTokenExpiry(token string) (time.Time, bool) {
+	claims, ok := accessTokenClaims(token)
+	if !ok {
+		return time.Time{}, false
+	}
+	return unixClaim(claims, "exp")
+}
+
+// accessTokenClaims decodes the unverified payload of a JWT. The claims are
+// only read for timing decisions and diagnostics; they prove nothing.
+func accessTokenClaims(token string) (map[string]interface{}, bool) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return time.Time{}, false
+		return nil, false
 	}
 
 	payload := parts[1]
@@ -402,19 +421,51 @@ func accessTokenExpiry(token string) (time.Time, bool) {
 		decoded, err = base64.URLEncoding.DecodeString(payload)
 	}
 	if err != nil {
-		return time.Time{}, false
+		return nil, false
 	}
 
 	var claims map[string]interface{}
-	if err := json.Unmarshal(decoded, &claims); err != nil {
-		return time.Time{}, false
+	if err := json.Unmarshal(decoded, &claims); err != nil || claims == nil {
+		return nil, false
 	}
+	return claims, true
+}
 
-	exp, ok := claims["exp"].(float64)
-	if !ok || exp <= 0 {
+func unixClaim(claims map[string]interface{}, name string) (time.Time, bool) {
+	value, ok := claims[name].(float64)
+	if !ok || value <= 0 {
 		return time.Time{}, false
 	}
-	return time.Unix(int64(exp), 0), true
+	return time.Unix(int64(value), 0), true
+}
+
+// accessTokenDiagnostics describes the timing of an access token for a log
+// line after a failed account validation: whether it is a decodable JWT,
+// whether it carries exp, whether it has expired, the signed minutes until
+// (positive) or since (negative) expiry, and its age when iat is present.
+// No claim value other than these derived numbers is ever included.
+func accessTokenDiagnostics(token string, now time.Time) string {
+	claims, ok := accessTokenClaims(token)
+	if !ok {
+		return "token_jwt=false"
+	}
+	parts := []string{"token_jwt=true"}
+	expiry, hasExp := unixClaim(claims, "exp")
+	parts = append(parts, fmt.Sprintf("token_has_exp=%t", hasExp))
+	if hasExp {
+		parts = append(parts,
+			fmt.Sprintf("token_expired=%t", now.After(expiry)),
+			fmt.Sprintf("token_expires_in_min=%d", roundMinutes(expiry.Sub(now))),
+		)
+	}
+	if issued, hasIat := unixClaim(claims, "iat"); hasIat {
+		parts = append(parts, fmt.Sprintf("token_age_min=%d", roundMinutes(now.Sub(issued))))
+	}
+	return strings.Join(parts, " ")
+}
+
+func roundMinutes(d time.Duration) int64 {
+	return int64(math.Round(d.Minutes()))
 }
 
 func serverSideTokenRefreshAllowed(sess *session.VintedSession) bool {
@@ -550,7 +601,9 @@ func (s *Server) refreshSessionWithLock(userID string, sess *session.VintedSessi
 		return nil, nil, err
 	}
 	if err := client.WarmUp(); err != nil {
-		log.Printf("[session] warmup warning before locked refresh for user %s: %v", userID, err)
+		// RefreshAccessToken would repeat the same homepage request and get
+		// the same answer, so a failed warmup ends this refresh.
+		return nil, nil, fmt.Errorf("warmup before refresh: %w", err)
 	}
 
 	if err := client.RefreshAccessToken(); err != nil {
@@ -607,6 +660,10 @@ func (s *Server) ValidateSessionForKeepAlive(sess *session.VintedSession) sessio
 			// A denial is not followed by a second, identical request.
 			return session.KeepAliveDeferred
 		}
+		if vinted.IsWarmupRedirectFailure(err) {
+			// GetAccountInfo would request the same redirecting page again.
+			return session.KeepAliveFailed
+		}
 	}
 	info, err := client.GetAccountInfo()
 	if err == nil {
@@ -615,6 +672,7 @@ func (s *Server) ValidateSessionForKeepAlive(sess *session.VintedSession) sessio
 		}
 		return session.KeepAliveTransient
 	}
+	log.Printf("[keep-alive] account validation failed for user %s: %v (%s)", sess.UserID, err, accessTokenDiagnostics(sess.AccessToken, time.Now()))
 
 	status := vinted.UpstreamStatus(err)
 	var authErr *vinted.AuthError
@@ -635,7 +693,6 @@ func (s *Server) ValidateSessionForKeepAlive(sess *session.VintedSession) sessio
 		}
 		return session.KeepAliveRejected
 	default:
-		log.Printf("[keep-alive] validation failed for user %s: %v", sess.UserID, err)
 		return session.KeepAliveTransient
 	}
 }
@@ -666,6 +723,10 @@ func keepAliveOutcomeForRefreshError(err error) session.KeepAliveOutcome {
 	if errors.As(err, &authErr) || status == http.StatusBadRequest || status == http.StatusUnauthorized {
 		return session.KeepAliveRejected
 	}
+	// Everything else, including a homepage that kept redirecting with these
+	// credentials (vinted.WarmupRedirectError), is not a definitive rejection:
+	// the session is degraded rather than invalidated, and RunKeepAlive stops
+	// checking it once it has not been valid for session.KeepAliveStaleAfter.
 	return session.KeepAliveFailed
 }
 
@@ -1438,6 +1499,16 @@ func (s *Server) completeExtensionSync(w http.ResponseWriter, link *session.Brow
 
 	req.CheckoutContext.apply(sess)
 
+	if accessTokenExpired(sess.AccessToken) {
+		// Browser-linked sessions are never refreshed server-side, so Vinted
+		// can only refuse a token that has already expired by its own claim.
+		// The browser is asked for a new one without a request to Vinted.
+		log.Printf("[extension-sync] browser token already expired for user %s (%s %s)", link.UserID,
+			accessTokenDiagnostics(sess.AccessToken, time.Now()), extensionSyncDomainDiagnostics(existingSession, incomingDomain))
+		s.rejectExtensionSyncToken(w, req, existingSession, incomingDomain, "The browser session token has expired", "access token has expired")
+		return
+	}
+
 	// From here on the sync would ask Vinted. While the member is paused or
 	// over budget it is answered without a client or a request.
 	reason, wait, err := s.sessions.ExtensionSyncPause(link.UserID)
@@ -1479,32 +1550,28 @@ func (s *Server) completeExtensionSync(w http.ResponseWriter, link *session.Brow
 			s.pauseExtensionSync(w, link.UserID, reason, pause)
 			return
 		}
+		if vinted.IsWarmupRedirectFailure(err) {
+			// The account check would request the same redirecting page
+			// again. It says nothing about the token, so the sync is paused.
+			s.pauseExtensionSync(w, link.UserID, "upstream_error", extensionSyncTransientPause)
+			return
+		}
 	}
 
 	info, err := accountInfoWithRefresh(client)
 	if err != nil {
 		// The error text carries only the step, HTTP status and Vinted's error
-		// enum, never response bodies or tokens.
-		log.Printf("[extension-sync] account validation failed for user %s: %v", link.UserID, err)
+		// enum, never response bodies or tokens. The token is described only
+		// by its expiry-derived timing.
+		log.Printf("[extension-sync] account validation failed for user %s: %v (%s %s)", link.UserID, err,
+			accessTokenDiagnostics(sess.AccessToken, time.Now()), extensionSyncDomainDiagnostics(existingSession, incomingDomain))
 		if reason, pause := extensionSyncPauseFor(err); reason != "" {
 			// Vinted did not reject the token, so the browser must not be
 			// told to renew it, and the stored session stays as it is.
 			s.pauseExtensionSync(w, link.UserID, reason, pause)
 			return
 		}
-		if existingSession != nil && existingSession.Status == "active" && !accessTokenExpired(existingSession.AccessToken) {
-			if err := s.sessions.TouchBrowserLink(req.LinkToken); err != nil {
-				log.Printf("[extension-sync] failed to touch browser link for user %s: %v", link.UserID, err)
-			}
-			writeJSON(w, 200, map[string]interface{}{
-				"status":         "ignored_invalid_browser_session",
-				"domain":         existingSession.Domain,
-				"ignored_domain": incomingDomain,
-				"error":          "Vinted rejected the browser session token",
-			})
-			return
-		}
-		writeError(w, "invalid browser token sync: "+err.Error(), 401)
+		s.rejectExtensionSyncToken(w, req, existingSession, incomingDomain, "Vinted rejected the browser session token", err.Error())
 		return
 	}
 	if err := s.sessions.ClearExtensionSyncPause(link.UserID); err != nil {
@@ -1567,6 +1634,36 @@ func (s *Server) completeExtensionSync(w http.ResponseWriter, link *session.Brow
 		"vinted_id":   linkedSession.VintedUserID,
 		"domain":      linkedSession.Domain,
 	})
+}
+
+// rejectExtensionSyncToken answers a sync whose browser token cannot be
+// used. A member with a working session keeps it and the browser is told its
+// token was ignored; otherwise the sync fails. The extension renews its Vinted
+// token after either answer.
+func (s *Server) rejectExtensionSyncToken(w http.ResponseWriter, req extensionSyncCompleteRequest, existingSession *session.VintedSession, incomingDomain, ignoredMessage, detail string) {
+	if existingSession != nil && existingSession.Status == "active" && !accessTokenExpired(existingSession.AccessToken) {
+		if err := s.sessions.TouchBrowserLink(req.LinkToken); err != nil {
+			log.Printf("[extension-sync] failed to touch browser link for user %s: %v", existingSession.UserID, err)
+		}
+		writeJSON(w, 200, map[string]interface{}{
+			"status":         "ignored_invalid_browser_session",
+			"domain":         existingSession.Domain,
+			"ignored_domain": incomingDomain,
+			"error":          ignoredMessage,
+		})
+		return
+	}
+	writeError(w, "invalid browser token sync: "+detail, 401)
+}
+
+// extensionSyncDomainDiagnostics reports, for a log line, whether the domain
+// the browser synced matches the stored session's domain. The validation
+// request itself is always made against the synced domain.
+func extensionSyncDomainDiagnostics(existing *session.VintedSession, incomingDomain string) string {
+	if existing == nil || strings.TrimSpace(existing.Domain) == "" {
+		return "linked_domain_match=none"
+	}
+	return fmt.Sprintf("linked_domain_match=%t", existing.Domain == incomingDomain)
 }
 
 // browserLinkStillValid reports whether the browser link token still resolves
@@ -2057,7 +2154,8 @@ func (s *Server) handleBrandSearch(w http.ResponseWriter, r *http.Request) {
 
 	brands, err := client.SearchBrands(catalogIDs, query)
 	if err != nil {
-		writeError(w, "failed to search brands: "+err.Error(), 502)
+		log.Printf("[server] search brands failed: %v", err)
+		writeError(w, "failed to search brands", 502)
 		return
 	}
 	writeJSON(w, 200, map[string]interface{}{"brands": brands})
@@ -2151,7 +2249,8 @@ func (s *Server) handlePlatformSearch(w http.ResponseWriter, r *http.Request) {
 
 	platforms, err := client.SearchPlatforms(catalogIDs, query)
 	if err != nil {
-		writeError(w, "failed to search platforms: "+err.Error(), 502)
+		log.Printf("[server] search platforms failed: %v", err)
+		writeError(w, "failed to search platforms", 502)
 		return
 	}
 	writeJSON(w, 200, map[string]interface{}{"platforms": platforms})
@@ -2220,6 +2319,32 @@ func writeMessagingError(w http.ResponseWriter, action string, err error) {
 	}
 }
 
+// writeNotificationsError answers a failed notification request with a
+// fixed, sanitized message. Like writeMessagingError it never changes the
+// linked session's status: notifications are an auxiliary read on the API
+// host, and a refusal there does not prove the session itself expired. The
+// account check owns that decision.
+func writeNotificationsError(w http.ResponseWriter, err error) {
+	log.Printf("[server] fetch notifications failed: %v", err)
+	switch status := vinted.UpstreamStatus(err); status {
+	case http.StatusTooManyRequests:
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error": "Vinted notifications are temporarily rate limited.",
+			"code":  "vinted_rate_limited",
+		})
+	case http.StatusUnauthorized, http.StatusForbidden:
+		writeJSON(w, http.StatusBadGateway, map[string]string{
+			"error": "Vinted refused the notification request for the linked session.",
+			"code":  "vinted_notifications_rejected",
+		})
+	default:
+		writeJSON(w, http.StatusBadGateway, map[string]string{
+			"error": "Vinted notifications are temporarily unavailable.",
+			"code":  "vinted_notifications_unavailable",
+		})
+	}
+}
+
 func (s *Server) handleNotifications(w http.ResponseWriter, r *http.Request) {
 	sess, client, ok := s.getSessionAndClient(r, w)
 	if !ok {
@@ -2242,38 +2367,7 @@ func (s *Server) handleNotifications(w http.ResponseWriter, r *http.Request) {
 
 	notifications, err := client.GetNotifications(page, perPage)
 	if err != nil {
-		switch vinted.UpstreamStatus(err) {
-		case http.StatusUnauthorized, http.StatusForbidden:
-			if sess.BrowserLinked {
-				sess.Status = "needs_browser_sync"
-				sess.InvalidReason = "notifications_auth_rejected"
-				s.storeSessionUpdate(sess)
-				writeJSON(w, http.StatusForbidden, map[string]interface{}{
-					"error":                 "The linked Vinted session needs to be refreshed from your browser.",
-					"code":                  "vinted_session_refresh_required",
-					"requires_browser_sync": true,
-				})
-			} else {
-				sess.Status = "needs_browser_reauth"
-				sess.InvalidReason = "notifications_auth_rejected"
-				s.storeSessionUpdate(sess)
-				writeJSON(w, http.StatusForbidden, map[string]interface{}{
-					"error":                   "The Vinted session has expired. Please refresh or update the linked session.",
-					"code":                    "vinted_session_reauth_required",
-					"requires_browser_reauth": true,
-				})
-			}
-		case http.StatusTooManyRequests:
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
-				"error": "Vinted notifications are temporarily rate limited.",
-				"code":  "vinted_rate_limited",
-			})
-		default:
-			writeJSON(w, http.StatusBadGateway, map[string]string{
-				"error": "Vinted notifications are temporarily unavailable.",
-				"code":  "vinted_notifications_unavailable",
-			})
-		}
+		writeNotificationsError(w, err)
 		return
 	}
 

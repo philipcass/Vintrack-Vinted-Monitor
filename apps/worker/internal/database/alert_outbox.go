@@ -21,6 +21,8 @@ const (
 	alertDeliveryLeaseDuration = 60 * time.Second
 	alertPruneBatchSize        = 10_000
 	alertPruneMaximumBatches   = 20
+	deadDestinationRejections  = 5
+	deadDestinationMinimumAge  = 30 * time.Minute
 )
 
 func AlertDestinationFingerprint(channel string, destination string) string {
@@ -118,7 +120,7 @@ func enqueueAlertNotificationTx(ctx context.Context, tx *sql.Tx, request model.A
 	}
 
 	type target struct{ channel, value string }
-	targets := []target{{"discord", request.DiscordTarget}, {"telegram", request.TelegramTarget}}
+	targets := []target{{"discord", request.DiscordTarget}, {"telegram", request.TelegramTarget}, {"push", request.PushTarget}}
 	deliveryCount := 0
 	for _, destination := range targets {
 		if strings.TrimSpace(destination.value) == "" {
@@ -250,10 +252,17 @@ func (s *Store) ClaimAlertDeliveries(ctx context.Context, claimToken string, lim
 					ELSE COALESCE(m.discord_webhook, '')
 				END
 				WHEN 'telegram' THEN COALESCE(tc.chat_id, '')
+				WHEN 'push' THEN CASE
+					WHEN EXISTS (SELECT 1 FROM push_subscriptions ps WHERE ps."userId" = n.user_id)
+						THEN COALESCE(n.user_id, '')
+					ELSE ''
+				END
 				ELSE ''
 			END AS destination,
 			claimed.destination_fingerprint, claimed.attempt_count, claimed.claim_token,
 			CASE
+				-- A device test belongs to no monitor or Price Watch.
+				WHEN n.kind = 'push_test' THEN TRUE
 				WHEN n.price_watch_id IS NOT NULL THEN COALESCE(pw.notifications_enabled, FALSE)
 				ELSE COALESCE(m.notifications_enabled, FALSE)
 			END,
@@ -265,6 +274,11 @@ func (s *Store) ClaimAlertDeliveries(ctx context.Context, claimToken string, lim
 				WHEN 'telegram' THEN CASE
 					WHEN n.price_watch_id IS NOT NULL THEN COALESCE(pw.telegram_active, FALSE)
 					ELSE COALESCE(m.telegram_active, FALSE)
+				END
+				WHEN 'push' THEN CASE
+					WHEN n.kind = 'push_test' THEN TRUE
+					WHEN n.price_watch_id IS NOT NULL THEN COALESCE(pw.push_active, FALSE)
+					ELSE COALESCE(m.push_active, FALSE)
 				END
 				ELSE FALSE
 			END AS channel_enabled,
@@ -434,6 +448,64 @@ func (s *Store) finishAlertDelivery(
 		return false, err
 	}
 	return true, nil
+}
+
+// DisableDeadAlertDestination switches a channel off once its Discord webhook or
+// Telegram chat has only been rejected as nonexistent: several times, over long
+// enough that a provider outage cannot be the cause, and with no alert accepted
+// in between. It covers all of the member's monitors and Price Watches that use
+// the destination and returns how many were changed.
+func (s *Store) DisableDeadAlertDestination(ctx context.Context, delivery model.AlertDelivery) (int64, error) {
+	if delivery.UserID == "" || delivery.Destination == "" {
+		return 0, nil
+	}
+	var active, disabledAt, usesDestination string
+	switch delivery.Channel {
+	case "discord":
+		active, disabledAt = "webhook_active", "webhook_disabled_at"
+		usesDestination = "discord_webhook = $2"
+	case "telegram":
+		active, disabledAt = "telegram_active", "telegram_disabled_at"
+		usesDestination = `EXISTS (SELECT 1 FROM telegram_connections WHERE "userId" = $1 AND chat_id = $2)`
+	default:
+		return 0, nil
+	}
+
+	var dead bool
+	if err := s.alertPool().QueryRowContext(ctx, `
+		WITH rejected AS (
+			SELECT d.created_at FROM alert_deliveries d
+			WHERE d.destination_fingerprint = $1 AND d.status = 'failed'
+			  AND d.last_reason_code = 'invalid_destination'
+			  AND d.created_at > GREATEST(
+				NOW() - INTERVAL '7 days',
+				(SELECT MAX(sent.created_at) FROM alert_deliveries sent
+				 WHERE sent.destination_fingerprint = $1 AND sent.status = 'sent')
+			  )
+		)
+		SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM rejected LIMIT $2) few) = $2
+			AND EXISTS (SELECT 1 FROM rejected WHERE created_at <= NOW() - $3::interval)`,
+		delivery.DestinationFingerprint, deadDestinationRejections,
+		fmt.Sprintf("%d seconds", int(deadDestinationMinimumAge.Seconds())),
+	).Scan(&dead); err != nil || !dead {
+		return 0, err
+	}
+
+	var disabled int64
+	err := s.alertPool().QueryRowContext(ctx, `
+		WITH changed_monitors AS (
+			UPDATE monitors SET `+active+` = FALSE, `+disabledAt+` = NOW()
+			WHERE "userId" = $1 AND `+active+` AND `+usesDestination+`
+			RETURNING id
+		), changed_watches AS (
+			UPDATE price_watches SET `+active+` = FALSE, `+disabledAt+` = NOW(), updated_at = NOW()
+			WHERE user_id = $1 AND `+active+` AND `+usesDestination+`
+			RETURNING id
+		)
+		SELECT (SELECT COUNT(*) FROM changed_monitors) + (SELECT COUNT(*) FROM changed_watches)`,
+		delivery.UserID, delivery.Destination,
+	).Scan(&disabled)
+	return disabled, err
 }
 
 func (s *Store) RetryAlertDelivery(

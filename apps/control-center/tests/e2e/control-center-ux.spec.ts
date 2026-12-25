@@ -1,5 +1,9 @@
 import { expect, test, type Page } from "@playwright/test";
 import { PrismaClient } from "@prisma/client";
+import {
+    openDashboardSettings,
+    startSelectingMonitors,
+} from "./dashboard-actions";
 
 test.describe.configure({ mode: "serial" });
 
@@ -446,10 +450,38 @@ test("filters monitors with the keyboard and restores focus on mobile", async ({
     }
 });
 
+test("lists active monitors before paused ones", async ({ page }) => {
+    await openMonitors(page);
+    const headings = page.getByTestId("monitor-status-heading");
+    await expect(headings).toHaveText([/^Active\s*\d+$/, /^Paused\s*\d+$/]);
+
+    const statuses = await page
+        .getByTestId("monitor-card")
+        .evaluateAll((cards) =>
+            cards.map((card) =>
+                [...card.querySelectorAll("button")].some(
+                    (button) => button.textContent?.trim() === "Resume",
+                )
+                    ? "paused"
+                    : "active",
+            ),
+        );
+    expect(statuses).toContain("active");
+    expect(statuses).toContain("paused");
+    expect(statuses).toEqual([...statuses].sort());
+
+    await page
+        .getByRole("group", { name: "Filter monitors by status" })
+        .getByRole("button", { name: /Active/ })
+        .click();
+    await expect(headings).toHaveCount(0);
+});
+
 test("selects only visible monitors and makes hidden selections explicit", async ({
     page,
 }) => {
     await openMonitors(page);
+    await startSelectingMonitors(page);
     if (page.viewportSize()!.width < 768) {
         await page
             .getByRole("button", { name: "Search monitors", exact: true })
@@ -480,9 +512,18 @@ test("selects only visible monitors and makes hidden selections explicit", async
         .uncheck();
     await expect(page.getByText("1 selected", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Clear", exact: true }).click();
-    await expect(
-        page.getByRole("button", { name: "Bulk edit", exact: true }),
-    ).toBeDisabled();
+    const bulkEdit = page.getByRole("button", {
+        name: "Bulk edit",
+        exact: true,
+    });
+    if (page.viewportSize()!.width < 640) {
+        await expect(bulkEdit).toBeHidden();
+        await expect(
+            page.getByRole("checkbox", { name: "Select visible monitors" }),
+        ).toBeHidden();
+    } else {
+        await expect(bulkEdit).toBeDisabled();
+    }
 });
 
 test("shows monitor status details and restores focus", async ({ page }) => {
@@ -927,7 +968,7 @@ test("keeps dashboard settings stable across tabs and defers the seller list", a
     const settings = page.getByRole("dialog", { name: "Dashboard settings" });
     await expect(page.getByTestId("monitor-card").first()).toBeVisible();
     expect(requests).toBe(0);
-    await page.getByRole("button", { name: "Dashboard settings" }).click();
+    await openDashboardSettings(page);
     await expect(settings).toBeVisible();
     const size = () =>
         settings.evaluate((element) => [
@@ -935,10 +976,73 @@ test("keeps dashboard settings stable across tabs and defers the seller list", a
             element.clientHeight,
         ]);
     const initial = await size();
-    for (const name of ["Telegram", "Banned sellers", "Alerts"]) {
+    for (const name of ["Telegram", "App push", "Banned sellers", "Alerts"]) {
         await settings.getByRole("tab", { name, exact: true }).click();
         await expect(settings.getByRole("tabpanel", { name })).toBeVisible();
         expect(await size()).toEqual(initial);
     }
     expect(requests).toBe(1);
+
+    await page.keyboard.press("Escape");
+    await expect(settings).toBeHidden();
+    await expect(
+        page.getByRole("button", {
+            name:
+                page.viewportSize()!.width < 640
+                    ? "Monitor actions"
+                    : "Dashboard settings",
+        }),
+    ).toBeFocused();
+});
+
+test("app push settings explain setup and list the member's devices", async ({
+    page,
+}) => {
+    let configured = false;
+    let tests = 0;
+    await page.route("**/api/push/subscription", (route) =>
+        route.fulfill({
+            json: configured
+                ? {
+                      configured: true,
+                      publicKey:
+                          "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+                      devices: [
+                          {
+                              endpoint: "https://web.push.apple.com/e2e-device",
+                              label: "iPhone",
+                              createdAt: "2026-12-20T10:00:00.000Z",
+                          },
+                      ],
+                  }
+                : { configured: false, publicKey: null, devices: [] },
+        }),
+    );
+    await page.route("**/api/push/test", (route) => {
+        tests++;
+        return route.fulfill({ json: { success: true, devices: 1 } });
+    });
+
+    await openMonitors(page);
+    const settings = page.getByRole("dialog", { name: "Dashboard settings" });
+    await openDashboardSettings(page);
+    await settings.getByRole("tab", { name: "App push", exact: true }).click();
+    await expect(
+        settings.getByText(
+            "Push notifications are not set up on this Vintrack instance.",
+        ),
+    ).toBeVisible();
+
+    configured = true;
+    await page.keyboard.press("Escape");
+    await page.reload();
+    await openDashboardSettings(page);
+    await settings.getByRole("tab", { name: "App push", exact: true }).click();
+    const panel = settings.getByTestId("push-notifications-panel");
+    await expect(
+        panel.getByRole("list", { name: "Devices with push" }),
+    ).toContainText("iPhone");
+    await panel.getByRole("button", { name: "Test" }).click();
+    await expect(page.getByText("Test sent")).toBeVisible();
+    expect(tests).toBe(1);
 });

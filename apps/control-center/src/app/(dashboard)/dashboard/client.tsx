@@ -6,12 +6,16 @@ import {
     MonitorRunButton,
     type MonitorRunAction,
 } from "@/components/monitors/monitor-card-controls";
+import { DashboardActionsMenu } from "@/components/monitors/dashboard-actions-menu";
 import { MonitorSearchWidget } from "@/components/monitors/monitor-search-widget";
 import {
     OwnProxyUsageSummary,
     ProxyUsageCount,
 } from "@/components/monitors/own-proxy-usage";
 import { FirstAlertStarCard } from "@/components/monitors/first-alert-star-card";
+import { InstallAppCard } from "@/components/pwa/install-app-card";
+import { PushNotificationsPanel } from "@/components/pwa/push-notifications-panel";
+import { PUSH_DEVICES_EVENT } from "@/components/pwa/push-client";
 
 import {
     useState,
@@ -41,6 +45,7 @@ import {
     Globe,
     Zap,
     Send,
+    Smartphone,
     Search,
     SlidersHorizontal,
     Timer,
@@ -77,12 +82,15 @@ import {
     setMonitorWebhookStatus,
     setMonitorNotificationsEnabled,
     toggleTelegramStatus,
+    togglePushStatus,
     bulkUpdateMonitors,
     type BulkMonitorUpdateInput,
 } from "@/actions/dashboard-actions";
 import { testDiscordWebhook } from "@/actions/monitor";
+import { DeadDestinationNotice } from "@/components/monitors/dead-destination-notice";
 import {
     updateDiscordMessageStyle,
+    updateMarketSignals,
     updateMonitorAlertDedupe,
     updateTelegramMessageStyle,
 } from "@/actions/account";
@@ -151,9 +159,14 @@ export type Monitor = {
     allowed_countries: string | null;
     min_seller_rating: number | null;
     min_seller_rating_count: number | null;
+    min_deal_percent: number | null;
     discord_webhook: string | null;
     webhook_active: boolean;
     telegram_active: boolean;
+    /** Vintrack switched the channel off because its target is gone. */
+    webhook_disabled: boolean;
+    telegram_disabled: boolean;
+    push_active: boolean;
     notifications_enabled: boolean;
     proxy_source: string;
     proxy_group_name: string | null;
@@ -200,7 +213,10 @@ type BulkDiscordMode = "unchanged" | "enable" | "disable" | "replace";
 type BulkTelegramMode = "unchanged" | "enable" | "disable";
 type BulkNotificationsMode = "unchanged" | "enable" | "disable";
 
-function getMonitorNotificationChannels(monitor: Monitor): string {
+function getMonitorNotificationChannels(
+    monitor: Monitor,
+    hasPushDevices: boolean,
+): string {
     const channels: string[] = [];
     if (monitor.discord_webhook && monitor.webhook_active) {
         channels.push("Discord");
@@ -208,11 +224,17 @@ function getMonitorNotificationChannels(monitor: Monitor): string {
     if (monitor.telegram_active) {
         channels.push("Telegram");
     }
+    if (hasPushDevices && monitor.push_active) {
+        channels.push("Push");
+    }
     return channels.join(" + ");
 }
 
-function hasActiveNotificationChannel(monitor: Monitor): boolean {
-    return getMonitorNotificationChannels(monitor).length > 0;
+function hasActiveNotificationChannel(
+    monitor: Monitor,
+    hasPushDevices: boolean,
+): boolean {
+    return getMonitorNotificationChannels(monitor, hasPushDevices).length > 0;
 }
 
 async function readApiError(res: Response, fallback: string) {
@@ -274,6 +296,9 @@ function getMonitorFilterLabels(
             `Seller ≥ ${monitor.min_seller_rating.toFixed(1)}★ · ${monitor.min_seller_rating_count}+ ratings`,
         );
     }
+    if (monitor.min_deal_percent != null) {
+        labels.push(`Alerts ≥ ${monitor.min_deal_percent}% below market`);
+    }
 
     return Array.from(new Set(labels));
 }
@@ -295,6 +320,8 @@ function getDemoMonitorLabel(monitor: Monitor, now: number) {
 export function DashboardClient({
     initialMonitors,
     initialDedupeMonitorAlerts,
+    marketSignalsAvailable,
+    initialMarketSignalsEnabled,
     initialTelegramMessageStyle,
     initialDiscordMessageStyle,
     quickStartEligible,
@@ -305,10 +332,14 @@ export function DashboardClient({
     freePoolUsage,
     ownProxyActiveLimit,
     firstAlertStarEnabled,
+    initialPushDeviceCount,
 }: {
+    initialPushDeviceCount: number;
     initialMonitors: Monitor[];
     userName: string;
     initialDedupeMonitorAlerts: boolean;
+    marketSignalsAvailable: boolean;
+    initialMarketSignalsEnabled: boolean;
     initialTelegramMessageStyle: NotificationMessageStyle;
     initialDiscordMessageStyle: NotificationMessageStyle;
     quickStartEligible: boolean;
@@ -331,18 +362,37 @@ export function DashboardClient({
     const [isUpdatingWebhookStatus, setIsUpdatingWebhookStatus] =
         useState(false);
     const [isTelegramActive, setIsTelegramActive] = useState(false);
+    const [isPushActive, setIsPushActive] = useState(true);
+    const [pushDeviceCount, setPushDeviceCount] = useState(
+        initialPushDeviceCount,
+    );
+    const hasPushDevices = pushDeviceCount > 0;
+    useEffect(() => {
+        const onDevices = (event: Event) => {
+            setPushDeviceCount((event as CustomEvent<number>).detail);
+        };
+        window.addEventListener(PUSH_DEVICES_EVENT, onDevices);
+        return () => window.removeEventListener(PUSH_DEVICES_EVENT, onDevices);
+    }, []);
     const [activationBlock, setActivationBlock] =
         useState<MonitorActivationBlock | null>(null);
     const [isTestingWebhook, setIsTestingWebhook] = useState(false);
     const [isTestingTelegram, setIsTestingTelegram] = useState(false);
     const [isCreatingTelegramCode, setIsCreatingTelegramCode] = useState(false);
     const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+    const settingsOpener = useRef<HTMLElement | null>(null);
+    const openSettings = () => {
+        settingsOpener.current = document.activeElement as HTMLElement | null;
+        setIsSettingsOpen(true);
+    };
     const [telegramConnection, setTelegramConnection] =
         useState<TelegramConnectionState | null>(null);
     const [telegramConnectCode, setTelegramConnectCode] =
         useState<TelegramConnectCode | null>(null);
     const [monitors, setMonitors] = useState<Monitor[]>(initialMonitors);
     const [selectedMonitorIds, setSelectedMonitorIds] = useState<number[]>([]);
+    // Phones hide the selection controls until the member asks for them.
+    const [isSelecting, setIsSelecting] = useState(false);
     const [monitorSearch, setMonitorSearch] = useState("");
     const [monitorScope, setMonitorScope] = useState<
         "all" | "active" | "paused"
@@ -397,6 +447,11 @@ export function DashboardClient({
         null,
     );
     const [isDedupePending, startDedupeTransition] = useTransition();
+    const [marketSignalsEnabled, setMarketSignalsEnabled] = useState(
+        initialMarketSignalsEnabled,
+    );
+    const [isMarketSignalsPending, startMarketSignalsTransition] =
+        useTransition();
     const [isTelegramStylePending, startTelegramStyleTransition] =
         useTransition();
     const [isDiscordStylePending, startDiscordStyleTransition] =
@@ -605,6 +660,17 @@ export function DashboardClient({
         telegramConnectCode,
     ]);
 
+    const changeWebhookInput = (value: string) => {
+        setWebhookInput(value);
+        // A replacement for a dead webhook is meant to be used right away.
+        if (
+            selectedMonitor?.webhook_disabled &&
+            value.trim() !== selectedMonitor.discord_webhook
+        ) {
+            setIsWebhookActive(true);
+        }
+    };
+
     const openWebhookDialog = (monitor: Monitor) => {
         setSelectedMonitor(monitor);
         setWebhookInput(monitor.discord_webhook || "");
@@ -612,16 +678,19 @@ export function DashboardClient({
             monitor.discord_webhook ? monitor.webhook_active : true,
         );
         setIsTelegramActive(monitor.telegram_active);
+        setIsPushActive(monitor.push_active);
         setTelegramConnectCode(null);
         setIsWebhookOpen(true);
     };
 
     const sortedMonitors = useMemo(() => {
         return [...monitors].sort((a, b) => {
-            const statusChangeDifference =
-                new Date(b.status_changed_at).getTime() -
-                new Date(a.status_changed_at).getTime();
-            return statusChangeDifference || b.id - a.id;
+            const activeDifference =
+                Number(b.status === "active") - Number(a.status === "active");
+            const createdDifference =
+                new Date(b.created_at).getTime() -
+                new Date(a.created_at).getTime();
+            return activeDifference || createdDifference || b.id - a.id;
         });
     }, [monitors]);
 
@@ -650,6 +719,11 @@ export function DashboardClient({
             return searchTerms.every((term) => searchable.includes(term));
         });
     }, [sortedMonitors, monitorSearch, monitorScope]);
+    const visibleActiveCount = visibleMonitors.filter(
+        (monitor) => monitor.status === "active",
+    ).length;
+    const showStatusHeadings =
+        visibleActiveCount > 0 && visibleActiveCount < visibleMonitors.length;
     const visibleMonitorIds = useMemo(
         () => new Set(visibleMonitors.map((monitor) => monitor.id)),
         [visibleMonitors],
@@ -771,6 +845,10 @@ export function DashboardClient({
                     return {
                         ...monitor,
                         ...updated,
+                        webhook_disabled:
+                            monitor.webhook_disabled && !input.discord,
+                        telegram_disabled:
+                            monitor.telegram_disabled && !input.telegram,
                         quiet_hours_mode:
                             updated.quiet_hours_mode === "slow"
                                 ? "slow"
@@ -780,6 +858,7 @@ export function DashboardClient({
             );
             setIsBulkEditOpen(false);
             setSelectedMonitorIds([]);
+            setIsSelecting(false);
             toast.success(
                 `${result.updatedCount} monitor${result.updatedCount === 1 ? "" : "s"} updated`,
             );
@@ -969,6 +1048,23 @@ export function DashboardClient({
         });
     };
 
+    const handleMarketSignalsChange = (checked: boolean) => {
+        setMarketSignalsEnabled(checked);
+        startMarketSignalsTransition(async () => {
+            const result = await updateMarketSignals(checked);
+            if ("error" in result) {
+                setMarketSignalsEnabled(!checked);
+                toast.error(result.error);
+                return;
+            }
+            toast.success(
+                checked
+                    ? "Market price and risk hints are on for new matches"
+                    : "Market price and risk hints are off",
+            );
+        });
+    };
+
     const handleTelegramMessageStyleChange = (
         style: NotificationMessageStyle,
     ) => {
@@ -1086,6 +1182,7 @@ export function DashboardClient({
                           ...m,
                           discord_webhook: webhookInput.trim() || null,
                           webhook_active: webhookActive,
+                          webhook_disabled: false,
                       }
                     : m,
             ),
@@ -1096,6 +1193,7 @@ export function DashboardClient({
                       ...monitor,
                       discord_webhook: webhookInput.trim() || null,
                       webhook_active: webhookActive,
+                      webhook_disabled: false,
                   }
                 : monitor,
         );
@@ -1136,12 +1234,22 @@ export function DashboardClient({
         setIsWebhookActive(checked);
         setIsUpdatingWebhookStatus(true);
         setSelectedMonitor((monitor) =>
-            monitor ? { ...monitor, webhook_active: checked } : monitor,
+            monitor
+                ? {
+                      ...monitor,
+                      webhook_active: checked,
+                      webhook_disabled: false,
+                  }
+                : monitor,
         );
         setMonitors((prev) =>
             prev.map((monitor) =>
                 monitor.id === monitorId
-                    ? { ...monitor, webhook_active: checked }
+                    ? {
+                          ...monitor,
+                          webhook_active: checked,
+                          webhook_disabled: false,
+                      }
                     : monitor,
             ),
         );
@@ -1298,6 +1406,8 @@ export function DashboardClient({
         return { activeCount, ownProxyCount, totalItems };
     }, [monitors]);
     const pausedCount = monitors.length - activeCount;
+    const canStartAll = pausedCount > 0 && !maintenanceEnabled;
+    const showSelection = isSelecting || selectedMonitorIds.length > 0;
 
     return (
         <div className="space-y-4">
@@ -1315,13 +1425,13 @@ export function DashboardClient({
                     <h1 className="text-2xl font-semibold tracking-tight">
                         Your monitors
                     </h1>
-                    <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-                        {pausedCount > 0 && !maintenanceEnabled && (
+                    <div className="flex flex-wrap items-center gap-2">
+                        {canStartAll && (
                             <Button
                                 variant="outline"
                                 size="sm"
                                 onClick={handleStartAll}
-                                className="flex-1 gap-1.5 border-emerald-200 text-emerald-700 hover:bg-emerald-50 hover:text-emerald-800 sm:flex-none dark:border-emerald-500/20 dark:bg-transparent dark:text-emerald-400 dark:hover:bg-emerald-500/10"
+                                className="hidden gap-1.5 border-emerald-200 text-emerald-700 hover:bg-emerald-50 hover:text-emerald-800 sm:inline-flex dark:border-emerald-500/20 dark:bg-transparent dark:text-emerald-400 dark:hover:bg-emerald-500/10"
                             >
                                 <PlayCircle className="h-3.5 w-3.5" /> Start All
                             </Button>
@@ -1331,7 +1441,7 @@ export function DashboardClient({
                                 variant="outline"
                                 size="sm"
                                 onClick={handleStopAll}
-                                className="flex-1 gap-1.5 border-red-200 text-red-600 hover:bg-red-50 hover:text-red-700 sm:flex-none dark:border-red-500/20 dark:bg-transparent dark:text-red-400 dark:hover:bg-red-500/10"
+                                className="hidden gap-1.5 border-red-200 text-red-600 hover:bg-red-50 hover:text-red-700 sm:inline-flex dark:border-red-500/20 dark:bg-transparent dark:text-red-400 dark:hover:bg-red-500/10"
                             >
                                 <StopCircle className="h-3.5 w-3.5" /> Stop All
                             </Button>
@@ -1340,20 +1450,41 @@ export function DashboardClient({
                             type="button"
                             variant="outline"
                             size="icon-sm"
-                            onClick={() => setIsSettingsOpen(true)}
+                            onClick={openSettings}
                             title="Dashboard settings"
                             aria-label="Dashboard settings"
-                            className="ui-icon-turn"
+                            className="ui-icon-turn hidden sm:inline-flex"
                         >
                             <Settings className="h-3.5 w-3.5" />
                         </Button>
-                        <Button
-                            asChild
-                            size="sm"
-                            className="flex-1 gap-1.5 sm:flex-none"
-                        >
+                        <DashboardActionsMenu
+                            onStartAll={
+                                canStartAll
+                                    ? () => void handleStartAll()
+                                    : undefined
+                            }
+                            onStopAll={
+                                activeCount > 0
+                                    ? () => void handleStopAll()
+                                    : undefined
+                            }
+                            onSelectMonitors={
+                                monitors.length > 0
+                                    ? () => setIsSelecting(true)
+                                    : undefined
+                            }
+                            onOpenSettings={openSettings}
+                        />
+                        <Button asChild size="sm" className="gap-1.5">
                             <CreateMonitorLink>
-                                <Plus className="h-3.5 w-3.5" /> New Monitor
+                                <Plus className="h-3.5 w-3.5" />
+                                <span>
+                                    New
+                                    <span className="max-sm:sr-only">
+                                        {" "}
+                                        Monitor
+                                    </span>
+                                </span>
                             </CreateMonitorLink>
                         </Button>
                     </div>
@@ -1361,23 +1492,23 @@ export function DashboardClient({
 
                 <div
                     data-testid="monitor-summary"
-                    className="text-muted-foreground flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1.5 text-xs tabular-nums"
+                    className="text-muted-foreground flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1.5 text-xs tabular-nums sm:gap-x-6"
                 >
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-[360px]:gap-x-3 sm:gap-x-4">
-                        <span>
+                        <span className="max-sm:sr-only">
                             <strong className="text-foreground font-medium">
                                 {monitors.length}
                             </strong>{" "}
                             {monitors.length === 1 ? "monitor" : "monitors"}
                         </span>
-                        <span className="flex items-center gap-1.5">
+                        <span className="flex items-center gap-1.5 max-sm:sr-only">
                             <span
                                 aria-hidden="true"
                                 className="size-1.5 rounded-full bg-emerald-500"
                             />
                             {activeCount} active
                         </span>
-                        <span className="flex items-center gap-1.5">
+                        <span className="flex items-center gap-1.5 max-sm:sr-only">
                             <span
                                 aria-hidden="true"
                                 className="bg-muted-foreground/50 size-1.5 rounded-full"
@@ -1388,7 +1519,8 @@ export function DashboardClient({
                             <strong className="text-foreground font-medium">
                                 {totalItems.toLocaleString("en-US")}
                             </strong>{" "}
-                            {totalItems === 1 ? "item" : "items"} found
+                            {totalItems === 1 ? "item" : "items"}
+                            <span className="max-sm:sr-only"> found</span>
                         </span>
                     </div>
                     <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
@@ -1426,6 +1558,7 @@ export function DashboardClient({
                 </div>
             </div>
 
+            <InstallAppCard />
             {firstAlertStarEnabled && <FirstAlertStarCard />}
 
             {monitors.length > 0 && (
@@ -1439,7 +1572,12 @@ export function DashboardClient({
                     pausedCount={pausedCount}
                 >
                     {monitors.length > 0 && (
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <div
+                            className={cn(
+                                "flex flex-wrap items-center gap-x-3 gap-y-1",
+                                !showSelection && "max-sm:sr-only",
+                            )}
+                        >
                             <Checkbox
                                 checked={
                                     allMonitorsSelected
@@ -1455,8 +1593,16 @@ export function DashboardClient({
                                 disabled={visibleMonitors.length === 0}
                                 onCheckedChange={toggleAllMonitorSelection}
                                 aria-label="Select visible monitors"
+                                className={cn(
+                                    !showSelection && "max-sm:hidden",
+                                )}
                             />
-                            <div className="mr-auto">
+                            <div
+                                className={cn(
+                                    "mr-auto",
+                                    !showSelection && "max-sm:hidden",
+                                )}
+                            >
                                 <p className="text-xs font-semibold">
                                     {selectedMonitorIds.length > 0
                                         ? `${selectedMonitorIds.length} selected`
@@ -1487,15 +1633,24 @@ export function DashboardClient({
                                     monitors
                                 </span>
                             </p>
-                            {selectedMonitorIds.length > 0 && (
+                            {showSelection && (
                                 <Button
                                     type="button"
                                     variant="ghost"
                                     size="sm"
-                                    onClick={() => setSelectedMonitorIds([])}
-                                    className="text-muted-foreground h-7 px-2 text-xs"
+                                    onClick={() => {
+                                        setSelectedMonitorIds([]);
+                                        setIsSelecting(false);
+                                    }}
+                                    className={cn(
+                                        "text-muted-foreground h-7 px-2 text-xs",
+                                        selectedMonitorIds.length === 0 &&
+                                            "sm:hidden",
+                                    )}
                                 >
-                                    Clear
+                                    {selectedMonitorIds.length > 0
+                                        ? "Clear"
+                                        : "Cancel"}
                                 </Button>
                             )}
                             <Button
@@ -1508,7 +1663,10 @@ export function DashboardClient({
                                 }
                                 disabled={selectedMonitorIds.length === 0}
                                 onClick={openBulkEditDialog}
-                                className="h-7 gap-1.5 px-2 text-xs"
+                                className={cn(
+                                    "h-7 gap-1.5 px-2 text-xs",
+                                    !showSelection && "max-sm:hidden",
+                                )}
                             >
                                 <ListChecks className="size-3.5" />
                                 {selectedMonitorIds.length > 0
@@ -1593,8 +1751,30 @@ export function DashboardClient({
                 </div>
             ) : (
                 <MonitorHealthProvider enabled={activeCount > 0}>
-                    <div className="grid auto-rows-fr grid-cols-1 gap-4 min-[1380px]:grid-cols-3 md:grid-cols-2">
-                        {visibleMonitors.map((m) => (
+                    <div className="grid grid-cols-1 gap-3 min-[1380px]:grid-cols-3 sm:gap-4 md:grid-cols-2">
+                        {visibleMonitors.flatMap((m, index) => [
+                            showStatusHeadings &&
+                            (index === 0 || index === visibleActiveCount) ? (
+                                <h2
+                                    key={
+                                        index === 0
+                                            ? "heading-active"
+                                            : "heading-paused"
+                                    }
+                                    data-testid="monitor-status-heading"
+                                    className={`text-foreground col-span-full flex items-center gap-2 text-sm font-semibold ${
+                                        index > 0 ? "mt-3 sm:mt-4" : ""
+                                    }`}
+                                >
+                                    {index === 0 ? "Active" : "Paused"}
+                                    <span className="text-muted-foreground font-normal tabular-nums">
+                                        {index === 0
+                                            ? visibleActiveCount
+                                            : visibleMonitors.length -
+                                              visibleActiveCount}
+                                    </span>
+                                </h2>
+                            ) : null,
                             <Card
                                 key={m.id}
                                 data-testid="monitor-card"
@@ -1605,7 +1785,7 @@ export function DashboardClient({
                                 }`}
                             >
                                 <CardContent className="flex h-full flex-1 flex-col p-0">
-                                    <div className="p-4 pb-3">
+                                    <div className="p-4 pb-3 max-sm:pt-3 max-sm:pb-1">
                                         <div className="flex items-start gap-3">
                                             <Checkbox
                                                 checked={selectedMonitorIdSet.has(
@@ -1615,7 +1795,11 @@ export function DashboardClient({
                                                     toggleMonitorSelection(m.id)
                                                 }
                                                 aria-label={`Select ${m.name}`}
-                                                className="mt-1.5"
+                                                className={cn(
+                                                    "mt-1.5",
+                                                    !showSelection &&
+                                                        "max-sm:hidden",
+                                                )}
                                             />
                                             <h3
                                                 className="text-foreground min-w-0 flex-1 truncate pt-1 text-base font-semibold tracking-tight"
@@ -1632,7 +1816,13 @@ export function DashboardClient({
                                             <MonitorEditLink monitorId={m.id} />
                                         </div>
                                         {m.demo_expires_at && (
-                                            <div className="mt-1.5 pl-7">
+                                            <div
+                                                className={cn(
+                                                    "mt-1.5 pl-7",
+                                                    !showSelection &&
+                                                        "max-sm:pl-0",
+                                                )}
+                                            >
                                                 <Badge
                                                     variant="outline"
                                                     className="border-amber-500/25 bg-amber-500/10 text-[10px] font-medium text-amber-700 dark:text-amber-300"
@@ -1647,9 +1837,9 @@ export function DashboardClient({
                                         )}
                                     </div>
 
-                                    <div className="px-4 pb-3">
+                                    <div className="px-4 pb-3 max-sm:pb-1.5">
                                         <div className="flex min-w-0 items-center gap-2">
-                                            <Search className="text-muted-foreground size-3.5 shrink-0" />
+                                            <Search className="text-muted-foreground size-3.5 shrink-0 max-sm:hidden" />
                                             <p
                                                 className="truncate text-sm font-medium"
                                                 title={m.query}
@@ -1659,18 +1849,18 @@ export function DashboardClient({
                                         </div>
                                     </div>
 
-                                    <div className="text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-2 px-4 pb-3 text-xs">
+                                    <div className="text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-2 px-4 pb-3 text-xs max-sm:gap-x-3 max-sm:pb-1.5">
                                         <span
                                             className="inline-flex min-w-0 items-center gap-1.5"
                                             title={getRegionLabel(m.region)}
                                         >
-                                            <Globe className="size-3.5 shrink-0" />
+                                            <Globe className="size-3.5 shrink-0 max-sm:hidden" />
                                             <span className="truncate">
                                                 {getRegionLabel(m.region)}
                                             </span>
                                         </span>
                                         <span className="inline-flex items-center gap-1.5">
-                                            <Timer className="size-3.5" />
+                                            <Timer className="size-3.5 max-sm:hidden" />
                                             {formatQueryDelay(m.query_delay_ms)}
                                         </span>
                                         <span>
@@ -1685,9 +1875,9 @@ export function DashboardClient({
                                         </span>
                                     </div>
 
-                                    <div className="flex px-4 pb-4 [&>span]:hidden">
+                                    <div className="flex px-4 pb-4 max-sm:pb-1.5 [&>span]:hidden">
                                         <div className="text-muted-foreground flex min-w-0 items-center gap-2 text-xs">
-                                            <SlidersHorizontal className="text-muted-foreground size-3.5" />
+                                            <SlidersHorizontal className="text-muted-foreground size-3.5 max-sm:hidden" />
                                             <span className="shrink-0">
                                                 {
                                                     getMonitorFilterLabels(
@@ -1795,11 +1985,11 @@ export function DashboardClient({
 
                                     <div className="flex-1" />
 
-                                    <div className="border-border/60 text-muted-foreground flex flex-wrap items-center gap-x-5 gap-y-2 border-t px-4 py-3">
+                                    <div className="border-border/60 text-muted-foreground flex flex-wrap items-center gap-x-5 gap-y-2 border-t px-4 py-3 max-sm:gap-x-3 max-sm:border-t-0 max-sm:pt-0">
                                         <div className="min-w-0">
                                             <p className="hidden">Results</p>
                                             <p className="flex items-center gap-1.5 text-xs">
-                                                <Package className="text-muted-foreground size-3.5" />
+                                                <Package className="text-muted-foreground size-3.5 max-sm:hidden" />
                                                 {m._count.items.toLocaleString()}{" "}
                                                 items found
                                             </p>
@@ -1829,12 +2019,13 @@ export function DashboardClient({
                                         </div>
                                     </div>
 
-                                    <div className="border-border/60 flex items-center justify-between gap-3 border-t px-4 py-3">
+                                    <div className="border-border/60 flex items-center justify-between gap-3 border-t px-4 py-3 max-sm:py-2">
                                         <div className="flex min-w-0 items-center gap-2.5">
                                             <div
                                                 className={`flex size-8 shrink-0 items-center justify-center rounded-lg transition-colors duration-200 ${
                                                     hasActiveNotificationChannel(
                                                         m,
+                                                        hasPushDevices,
                                                     ) && m.notifications_enabled
                                                         ? "bg-indigo-500/10 text-indigo-600 dark:text-indigo-400"
                                                         : "bg-muted text-muted-foreground"
@@ -1862,6 +2053,7 @@ export function DashboardClient({
                                             <div className="min-w-0">
                                                 {hasActiveNotificationChannel(
                                                     m,
+                                                    hasPushDevices,
                                                 ) ? (
                                                     <>
                                                         <p
@@ -1883,6 +2075,7 @@ export function DashboardClient({
                                                         <p className="text-muted-foreground truncate text-[11px]">
                                                             {getMonitorNotificationChannels(
                                                                 m,
+                                                                hasPushDevices,
                                                             )}
                                                         </p>
                                                     </>
@@ -1898,7 +2091,8 @@ export function DashboardClient({
                                                             Set up alerts
                                                         </span>
                                                         <span className="text-muted-foreground block text-[11px]">
-                                                            Discord or Telegram
+                                                            Discord, Telegram or
+                                                            push
                                                         </span>
                                                     </button>
                                                 )}
@@ -1907,6 +2101,7 @@ export function DashboardClient({
                                         <div className="flex shrink-0 items-center gap-1.5">
                                             {hasActiveNotificationChannel(
                                                 m,
+                                                hasPushDevices,
                                             ) && (
                                                 <Switch
                                                     className="monitor-notification-switch"
@@ -1953,7 +2148,20 @@ export function DashboardClient({
                                         </div>
                                     </div>
 
-                                    <div className="border-border/60 bg-muted/10 flex flex-wrap items-center gap-2 border-t px-3 py-2.5">
+                                    <DeadDestinationNotice
+                                        discord={
+                                            m.webhook_disabled &&
+                                            !m.webhook_active
+                                        }
+                                        telegram={
+                                            m.telegram_disabled &&
+                                            !m.telegram_active
+                                        }
+                                        onFix={() => openWebhookDialog(m)}
+                                        className="border-t border-amber-500/25 bg-amber-500/[0.06] px-3 py-2.5"
+                                    />
+
+                                    <div className="border-border/60 bg-muted/10 flex flex-wrap items-center gap-2 border-t px-3 py-2.5 max-sm:py-2">
                                         <div className="inline-flex max-w-full flex-wrap items-center gap-x-3 gap-y-1">
                                             <MonitorRunButton
                                                 active={m.status === "active"}
@@ -1990,14 +2198,20 @@ export function DashboardClient({
                                                 prefetch={false}
                                                 href={`/monitors/${m.id}`}
                                             >
-                                                View monitor
+                                                <span>
+                                                    View
+                                                    <span className="max-sm:sr-only">
+                                                        {" "}
+                                                        monitor
+                                                    </span>
+                                                </span>
                                                 <ArrowRight className="h-3 w-3" />
                                             </Link>
                                         </Button>
                                     </div>
                                 </CardContent>
-                            </Card>
-                        ))}
+                            </Card>,
+                        ])}
                     </div>
                 </MonitorHealthProvider>
             )}
@@ -2468,7 +2682,13 @@ export function DashboardClient({
             />
 
             <Dialog open={isSettingsOpen} onOpenChange={setIsSettingsOpen}>
-                <DialogContent className="h-[min(41rem,calc(100dvh-2rem))] grid-rows-[auto_minmax(0,1fr)_auto] overflow-y-auto max-sm:p-4 sm:h-[min(34rem,calc(100dvh-2rem))] sm:max-w-2xl [@media(max-height:400px)]:block [@media(max-height:400px)]:space-y-4">
+                <DialogContent
+                    onCloseAutoFocus={(event) => {
+                        event.preventDefault();
+                        settingsOpener.current?.focus();
+                    }}
+                    className="h-[min(41rem,calc(100dvh-2rem))] grid-rows-[auto_minmax(0,1fr)_auto] overflow-y-auto max-sm:p-4 sm:h-[min(34rem,calc(100dvh-2rem))] sm:max-w-2xl [@media(max-height:400px)]:block [@media(max-height:400px)]:space-y-4"
+                >
                     <DialogHeader>
                         <DialogTitle>Dashboard settings</DialogTitle>
                         <DialogDescription>
@@ -2489,6 +2709,7 @@ export function DashboardClient({
                                 [
                                     ["alerts", "Alerts", Bell],
                                     ["telegram", "Telegram", Send],
+                                    ["push", "App push", Smartphone],
                                     ["sellers", "Banned sellers", UserX],
                                 ] as const
                             ).map(([value, label, Icon]) => (
@@ -2504,6 +2725,9 @@ export function DashboardClient({
                         </Tabs.List>
                         <Tabs.Content value="telegram">
                             {telegramConnectionPanel}
+                        </Tabs.Content>
+                        <Tabs.Content value="push">
+                            <PushNotificationsPanel />
                         </Tabs.Content>
                         <Tabs.Content value="alerts" className="space-y-4">
                             <div className="border-border/80 bg-muted/30 flex items-center justify-between gap-4 rounded-lg border p-3">
@@ -2535,6 +2759,45 @@ export function DashboardClient({
                                     onCheckedChange={handleDedupeChange}
                                 />
                             </div>
+
+                            {marketSignalsAvailable && (
+                                <div className="border-border/80 bg-muted/30 flex items-center justify-between gap-4 rounded-lg border p-3">
+                                    <div className="space-y-0.5">
+                                        <div className="flex items-center gap-2">
+                                            <Label
+                                                htmlFor="market-signals"
+                                                className="text-sm font-medium"
+                                            >
+                                                Market price and risk hints
+                                            </Label>
+                                            <Badge
+                                                variant="outline"
+                                                className="bg-background text-[10px]"
+                                            >
+                                                {marketSignalsEnabled
+                                                    ? "On"
+                                                    : "Off"}
+                                            </Badge>
+                                        </div>
+                                        <p className="text-muted-foreground text-[12px]">
+                                            Compare new matches with similar
+                                            listings and flag ones worth a
+                                            closer look, in the feed and in
+                                            alerts. Risk hints are heuristic,
+                                            not a verdict on authenticity.
+                                        </p>
+                                    </div>
+                                    <Switch
+                                        id="market-signals"
+                                        aria-label="Toggle market price and risk hints"
+                                        checked={marketSignalsEnabled}
+                                        disabled={isMarketSignalsPending}
+                                        onCheckedChange={
+                                            handleMarketSignalsChange
+                                        }
+                                    />
+                                </div>
+                            )}
 
                             <div className="border-border/80 rounded-lg border">
                                 <div className="border-border/80 border-b p-3">
@@ -2743,7 +3006,7 @@ export function DashboardClient({
             </Dialog>
 
             <Dialog open={isWebhookOpen} onOpenChange={setIsWebhookOpen}>
-                <DialogContent>
+                <DialogContent className="max-h-[90dvh] overflow-y-auto">
                     <DialogHeader>
                         <DialogTitle>Notifications</DialogTitle>
                         <DialogDescription>
@@ -2785,6 +3048,7 @@ export function DashboardClient({
                                         <p className="text-muted-foreground mt-0.5 text-[12px]">
                                             {!hasActiveNotificationChannel(
                                                 selectedMonitor,
+                                                hasPushDevices,
                                             )
                                                 ? "Enable a delivery channel below to use alerts."
                                                 : selectedMonitor.notifications_enabled
@@ -2804,6 +3068,7 @@ export function DashboardClient({
                                         ) ||
                                         !hasActiveNotificationChannel(
                                             selectedMonitor,
+                                            hasPushDevices,
                                         )
                                     }
                                     onCheckedChange={(checked) =>
@@ -2816,6 +3081,18 @@ export function DashboardClient({
                                 />
                             </div>
                         )}
+
+                        <DeadDestinationNotice
+                            discord={Boolean(
+                                selectedMonitor?.webhook_disabled &&
+                                !selectedMonitor.webhook_active,
+                            )}
+                            telegram={Boolean(
+                                selectedMonitor?.telegram_disabled &&
+                                !selectedMonitor.telegram_active,
+                            )}
+                            className="rounded-lg border border-amber-500/25 bg-amber-500/[0.06] p-3"
+                        />
 
                         <div className="border-border/80 bg-muted/25 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2">
                             <p className="text-muted-foreground text-[12px]">
@@ -2843,7 +3120,7 @@ export function DashboardClient({
                             <SavedDiscordWebhookSelect
                                 key={selectedMonitor?.id}
                                 value={webhookInput}
-                                onChange={setWebhookInput}
+                                onChange={changeWebhookInput}
                             />
                             <div className="flex gap-2">
                                 <Input
@@ -2851,7 +3128,7 @@ export function DashboardClient({
                                     placeholder="https://discord.com/api/webhooks/"
                                     value={webhookInput}
                                     onChange={(e) =>
-                                        setWebhookInput(e.target.value)
+                                        changeWebhookInput(e.target.value)
                                     }
                                     className="flex-1"
                                 />
@@ -2917,6 +3194,7 @@ export function DashboardClient({
                                                 ? {
                                                       ...monitor,
                                                       telegram_active: checked,
+                                                      telegram_disabled: false,
                                                   }
                                                 : monitor,
                                         );
@@ -2928,6 +3206,7 @@ export function DashboardClient({
                                                           ...m,
                                                           telegram_active:
                                                               checked,
+                                                          telegram_disabled: false,
                                                       }
                                                     : m,
                                             ),
@@ -2946,6 +3225,65 @@ export function DashboardClient({
                                                 },
                                             );
                                         }
+                                    }}
+                                />
+                            </div>
+                        )}
+
+                        <PushNotificationsPanel hideWhenUnavailable />
+
+                        {hasPushDevices && (
+                            <div className="border-border/80 bg-muted/45 flex items-center justify-between space-x-2 rounded-lg border p-3">
+                                <div className="flex flex-col space-y-0.5">
+                                    <Label
+                                        htmlFor="push-active-mode"
+                                        className="cursor-pointer text-sm font-medium"
+                                    >
+                                        Enable app push
+                                    </Label>
+                                    <span className="text-muted-foreground text-[12px]">
+                                        Send new item and monitor status
+                                        notifications to your devices with push
+                                        turned on.
+                                    </span>
+                                </div>
+                                <Switch
+                                    id="push-active-mode"
+                                    checked={isPushActive}
+                                    onCheckedChange={(checked) => {
+                                        if (!selectedMonitor) return;
+                                        const monitorId = selectedMonitor.id;
+                                        setIsPushActive(checked);
+                                        setSelectedMonitor((monitor) =>
+                                            monitor
+                                                ? {
+                                                      ...monitor,
+                                                      push_active: checked,
+                                                  }
+                                                : monitor,
+                                        );
+                                        setMonitors((prev) =>
+                                            prev.map((m) =>
+                                                m.id === monitorId
+                                                    ? {
+                                                          ...m,
+                                                          push_active: checked,
+                                                      }
+                                                    : m,
+                                            ),
+                                        );
+                                        toast.promise(
+                                            togglePushStatus(
+                                                monitorId,
+                                                checked,
+                                            ),
+                                            {
+                                                success: checked
+                                                    ? "App push activated"
+                                                    : "App push deactivated",
+                                                error: "Failed to toggle app push",
+                                            },
+                                        );
                                     }}
                                 />
                             </div>

@@ -297,16 +297,9 @@ func (c *Client) warmUpPage(pagePath string, force bool) error {
 		return nil
 	}
 
-	u := fmt.Sprintf("https://%s%s", c.session.Domain, pagePath)
-	req, _ := http.NewRequest("GET", u, nil)
-	req.Header = http.Header{
-		"User-Agent":      {c.userAgent()},
-		"Accept":          {"text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"},
-		"Accept-Language": {c.locale() + ",en;q=0.8"},
-	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.fetchWarmupPage(pagePath)
 	if err != nil {
-		return fmt.Errorf("warmup %s: %w", pagePath, err)
+		return err
 	}
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxWarmupResponseBytes+1))
 	resp.Body.Close()
@@ -355,6 +348,104 @@ func (c *Client) warmUpPage(pagePath string, force bool) error {
 	}
 	log.Printf("[vinted] warmup done for %s path=%s csrf=%v anon_id=%v", c.session.Domain, pagePath, c.csrfToken != "", c.anonID != "")
 	return nil
+}
+
+// maxWarmupRedirects bounds the redirects one warmup follows. It matches the
+// worker's homepage warmup. A locale or host redirect needs one hop; a page
+// that keeps redirecting (for example between the homepage and the session
+// refresh page for credentials Vinted no longer accepts) is not followed ten
+// times by the HTTP client's default policy.
+const maxWarmupRedirects = 3
+
+// maxWarmupRedirectBodyBytes bounds what is read from a redirect response
+// before its connection is reused.
+const maxWarmupRedirectBodyBytes = 64 * 1024
+
+// WarmupRedirectError reports a warmup page that did not settle within
+// maxWarmupRedirects redirects. The redirect target is not kept: it can carry
+// query parameters of the member's session.
+type WarmupRedirectError struct {
+	Path      string
+	Redirects int
+	// Reason is one of "loop", "too_many", "missing_location" or "off_domain".
+	Reason string
+}
+
+func (e *WarmupRedirectError) Error() string {
+	return fmt.Sprintf("warmup %s: redirect %s after %d redirects", e.Path, e.Reason, e.Redirects)
+}
+
+// IsWarmupRedirectFailure reports whether err is a warmup that redirected
+// without settling on a page.
+func IsWarmupRedirectFailure(err error) bool {
+	var redirectErr *WarmupRedirectError
+	return errors.As(err, &redirectErr)
+}
+
+func isFollowedRedirectStatus(status int) bool {
+	switch status {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	}
+	return false
+}
+
+// fetchWarmupPage requests the warmup page and follows at most
+// maxWarmupRedirects redirects itself, only over https to a supported Vinted
+// account host. A redirect back to a URL already requested ends the warmup at
+// once. The caller owns the returned body.
+func (c *Client) fetchWarmupPage(pagePath string) (*http.Response, error) {
+	wasFollowing := c.httpClient.GetFollowRedirect()
+	c.httpClient.SetFollowRedirect(false)
+	defer c.httpClient.SetFollowRedirect(wasFollowing)
+
+	currentURL := fmt.Sprintf("https://%s%s", c.session.Domain, pagePath)
+	visited := map[string]bool{}
+	for redirects := 0; ; redirects++ {
+		visited[currentURL] = true
+		req, err := http.NewRequest("GET", currentURL, nil)
+		if err != nil {
+			return nil, fmt.Errorf("create warmup request: %w", err)
+		}
+		req.Header = http.Header{
+			"User-Agent":      {c.userAgent()},
+			"Accept":          {"text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"},
+			"Accept-Language": {c.locale() + ",en;q=0.8"},
+		}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("warmup %s: %w", pagePath, err)
+		}
+		if !isFollowedRedirectStatus(resp.StatusCode) {
+			return resp, nil
+		}
+
+		location := strings.TrimSpace(resp.Header.Get("Location"))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxWarmupRedirectBodyBytes))
+		resp.Body.Close()
+		failure := &WarmupRedirectError{Path: pagePath, Redirects: redirects}
+		if location == "" {
+			failure.Reason = "missing_location"
+			return nil, failure
+		}
+		next, err := req.URL.Parse(location)
+		if err != nil || next.Scheme != "https" || next.Port() != "" || !IsSupportedAccountDomain(next.Hostname()) {
+			failure.Reason = "off_domain"
+			return nil, failure
+		}
+		next.Fragment = ""
+		if visited[next.String()] {
+			failure.Redirects = redirects + 1
+			failure.Reason = "loop"
+			return nil, failure
+		}
+		if redirects >= maxWarmupRedirects {
+			failure.Reason = "too_many"
+			return nil, failure
+		}
+		currentURL = next.String()
+	}
 }
 
 func hasBrowserCheckoutCookie(header string) bool {
@@ -2665,7 +2756,7 @@ func (c *Client) doGetWardrobe(vintedUserID int64, page, perPage int, order stri
 	log.Printf("[vinted] GET /api/v2/wardrobe/%d/items?page=%d&per_page=%d&order=%s -> %d (%d bytes)", vintedUserID, page, perPage, order, resp.StatusCode, len(body))
 
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncate(string(body), 300))
+		return nil, withRetryAfter(vintedHTTPError("wardrobe", resp.StatusCode, string(body)), resp.Header)
 	}
 
 	var wardrobe WardrobeResponse
@@ -3435,38 +3526,21 @@ func (c *Client) EnrichFavorites(favs *FavoritesResponse) {
 	wg.Wait()
 }
 
+// GetNotifications reads the member's notification list. Vinted serves it
+// from the API host (api.<market>/inbox-notifications/v1/notifications); the
+// former www.<market>/web/gateway route now answers 404. A token refresh is
+// attempted only after a definite 401.
 func (c *Client) GetNotifications(page, perPage int) (*NotificationsResponse, error) {
-	notifications, err := c.doGetNotifications(page, perPage)
-	if err == nil {
-		return notifications, nil
-	}
-
-	if shouldAttemptTokenRefresh(err) {
-		if warmErr := c.ForceWarmUp(); warmErr == nil {
-			if retried, retryErr := c.doGetNotifications(page, perPage); retryErr == nil {
-				return retried, nil
-			} else {
-				err = retryErr
-			}
-		}
-	}
-
-	if shouldAttemptTokenRefresh(err) && c.session.RefreshToken != "" {
-		log.Printf("[vinted] get notifications got %v, attempting token refresh...", err)
-		if refreshErr := c.RefreshAccessToken(); refreshErr != nil {
-			log.Printf("[vinted] token refresh failed: %v", refreshErr)
-			return nil, err
-		}
-		return c.doGetNotifications(page, perPage)
-	}
+	var notifications *NotificationsResponse
+	err := c.withMessagingAuthRetry("get notifications", func() error {
+		result, err := c.doGetNotifications(page, perPage)
+		notifications = result
+		return err
+	})
 	return notifications, err
 }
 
 func (c *Client) doGetNotifications(page, perPage int) (*NotificationsResponse, error) {
-	if err := c.WarmUp(); err != nil {
-		log.Printf("[vinted] warmup failed before get notifications: %v", err)
-	}
-
 	if page <= 0 {
 		page = 1
 	}
@@ -3474,28 +3548,20 @@ func (c *Client) doGetNotifications(page, perPage int) (*NotificationsResponse, 
 		perPage = 5
 	}
 
-	u := fmt.Sprintf("https://%s/web/gateway/inbox-notifications/v1/notifications?page=%d&per_page=%d", c.session.Domain, page, perPage)
-	req, err := http.NewRequest("GET", u, nil)
+	host, err := messagingAPIHost(c.session.Domain)
 	if err != nil {
-		return nil, fmt.Errorf("create notifications request: %w", err)
+		return nil, err
 	}
-	req.Header = c.apiHeaders()
-	req.Header.Set("Referer", fmt.Sprintf("https://%s/", c.session.Domain))
-	req.Header.Set("Platform", "web")
-	req.Header.Set("X-Next-App", "marketplace-web")
-
-	resp, err := c.httpClient.Do(req)
+	if err := c.WarmUp(); err != nil {
+		log.Printf("[vinted] warmup failed before get notifications: %v", err)
+	}
+	path := fmt.Sprintf("/inbox-notifications/v1/notifications?page=%d&per_page=%d", page, perPage)
+	body, err := c.doSiteAPIRequest(host, "GET", "fetch notifications", path, "/", nil, http.Header{
+		"Platform":   {"web"},
+		"X-Next-App": {"marketplace-web"},
+	})
 	if err != nil {
-		return nil, fmt.Errorf("notifications request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
-	contentType := resp.Header.Get("Content-Type")
-	log.Printf("[vinted] GET /web/gateway/inbox-notifications/v1/notifications?page=%d&per_page=%d -> %d content_type=%q bytes=%d", page, perPage, resp.StatusCode, contentType, len(body))
-
-	if resp.StatusCode != 200 {
-		return nil, newUpstreamHTTPError("fetch notifications", resp.StatusCode, contentType, body)
+		return nil, err
 	}
 
 	var notifications NotificationsResponse

@@ -47,6 +47,7 @@ model User {
   banned_at                 DateTime? @db.Timestamp(6)
   monitor_onboarding_status String    @default("pending") @db.VarChar(20)
   dedupe_monitor_alerts     Boolean   @default(false)
+  market_signals_enabled    Boolean   @default(false)
   checkout_enabled         Boolean   @default(false)
   checkout_preferences     Json?
   checkout_risk_version     Int       @default(0)
@@ -64,6 +65,7 @@ model User {
   seller_bans                  seller_bans[]
   telegram_connections         telegram_connections[]
   telegram_connect_codes       telegram_connect_codes[]
+  push_subscriptions           push_subscriptions[]
   vinted_session               vinted_sessions?
   vinted_browser_link          vinted_browser_links?
   checkout_agent_device        checkout_agent_devices?
@@ -77,6 +79,13 @@ model User {
   assigned_github_sponsorships github_sponsorships[]
   price_watches                price_watches[]
   account_automation_attempts  account_automation_attempts[]
+  listing_relist_jobs          listing_relist_jobs[]
+  finance_purchases            finance_purchases[]
+  finance_items                finance_items[]
+  finance_sales                finance_sales[]
+  finance_expenses             finance_expenses[]
+  finance_settings             finance_settings?
+  finance_sync_dismissals      finance_sync_dismissals[]
 
   @@index([name])
   @@index([createdAt])
@@ -284,6 +293,8 @@ model monitors {
   allowed_countries        String?   @db.VarChar(500)
   min_seller_rating        Float?
   min_seller_rating_count  Int?
+  min_deal_percent         Int?
+  alert_without_estimate   Boolean  @default(true)
   status                   String?   @default("active") @db.VarChar(50)
   created_at               DateTime? @default(now()) @db.Timestamp(6)
   demo_expires_at          DateTime? @db.Timestamp(6)
@@ -291,6 +302,9 @@ model monitors {
   discord_webhook          String?
   webhook_active           Boolean   @default(true)
   telegram_active          Boolean   @default(false)
+  webhook_disabled_at      DateTime? @db.Timestamp(6)
+  telegram_disabled_at     DateTime? @db.Timestamp(6)
+  push_active              Boolean   @default(true)
   notifications_enabled    Boolean   @default(true)
 
   proxy_group_id      Int?
@@ -355,6 +369,166 @@ model account_automation_attempts {
   @@unique([user_id, account_id, domain, item_id, kind])
   @@index([user_id, account_id, domain, created_at])
   @@index([monitor_id, created_at])
+}
+
+// A relist of one of the member's own listings. Owned by vinted-service; the
+// partial unique index on open jobs lives in the migration.
+model listing_relist_jobs {
+  id             BigInt                  @id @default(autoincrement())
+  user_id        String
+  user           User                    @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  account_id     BigInt
+  domain         String                  @db.VarChar(255)
+  source_item_id BigInt
+  new_item_id    BigInt?
+  stage          String                  @default("snapshotted") @db.VarChar(20)
+  error_code     String                  @default("") @db.VarChar(40)
+  title          String                  @db.VarChar(200)
+  snapshot       Json
+  attempts       Int                     @default(0)
+  claimed_until  DateTime?               @db.Timestamp(6)
+  created_at     DateTime                @default(now()) @db.Timestamp(6)
+  updated_at     DateTime                @default(now()) @db.Timestamp(6)
+  deleted_at     DateTime?               @db.Timestamp(6)
+  completed_at   DateTime?               @db.Timestamp(6)
+  photos         listing_relist_photos[]
+
+  @@index([user_id, account_id, domain, created_at])
+}
+
+model listing_relist_photos {
+  job_id       BigInt
+  job          listing_relist_jobs @relation(fields: [job_id], references: [id], onDelete: Cascade)
+  position     Int                 @db.SmallInt
+  content_type String              @db.VarChar(20)
+  data         Bytes
+
+  @@id([job_id, position])
+}
+
+// Reseller finance ledger. Amounts are minor units (cents) in the row's
+// currency; reports never convert between currencies.
+model finance_purchases {
+  id             BigInt          @id @default(autoincrement())
+  user_id        String
+  user           User            @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  purchased_at   DateTime        @db.Timestamp(6)
+  platform       String          @db.VarChar(20)
+  seller         String?         @db.VarChar(200)
+  source_url     String?         @db.VarChar(1000)
+  vinted_item_id BigInt?
+  item_cost      Int             @default(0)
+  buyer_fee      Int             @default(0)
+  shipping_cost  Int             @default(0)
+  other_cost     Int             @default(0)
+  currency       String          @db.VarChar(3)
+  notes          String?         @db.VarChar(2000)
+  created_at     DateTime        @default(now()) @db.Timestamp(6)
+  items          finance_items[]
+
+  @@index([user_id, purchased_at])
+}
+
+model finance_items {
+  id                BigInt             @id @default(autoincrement())
+  user_id           String
+  user              User               @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  purchase_id       BigInt?
+  purchase          finance_purchases? @relation(fields: [purchase_id], references: [id], onDelete: SetNull)
+  sku               String             @db.VarChar(20)
+  title             String             @db.VarChar(300)
+  brand             String?            @db.VarChar(100)
+  size              String?            @db.VarChar(50)
+  category          String?            @db.VarChar(100)
+  condition         String?            @db.VarChar(100)
+  photo_url         String?            @db.VarChar(1000)
+  storage_location  String?            @db.VarChar(100)
+  tags              String[]           @default([])
+  notes             String?            @db.VarChar(2000)
+  status            String             @default("in_stock") @db.VarChar(20)
+  allocated_cost    Int                @default(0)
+  currency          String             @db.VarChar(3)
+  estimated_value   Int?
+  vinted_listing_id BigInt?
+  listed_at         DateTime?          @db.Timestamp(6)
+  acquired_at       DateTime           @default(now()) @db.Timestamp(6)
+  created_at        DateTime           @default(now()) @db.Timestamp(6)
+  updated_at        DateTime           @default(now()) @updatedAt @db.Timestamp(6)
+  sales             finance_sales[]
+  expenses          finance_expenses[]
+
+  @@unique([user_id, sku])
+  @@unique([user_id, vinted_listing_id])
+  @@index([user_id, status])
+  @@index([purchase_id])
+}
+
+model finance_sales {
+  id                BigInt        @id @default(autoincrement())
+  user_id           String
+  user              User          @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  sale_group_id     String        @db.VarChar(36)
+  item_id           BigInt
+  item              finance_items @relation(fields: [item_id], references: [id], onDelete: Cascade)
+  platform          String        @db.VarChar(20)
+  sold_at           DateTime      @db.Timestamp(6)
+  sale_price        Int
+  shipping_charged  Int           @default(0)
+  platform_fee      Int           @default(0)
+  shipping_cost     Int           @default(0)
+  other_cost        Int           @default(0)
+  currency          String        @db.VarChar(3)
+  buyer             String?       @db.VarChar(200)
+  status            String        @default("completed") @db.VarChar(20)
+  paid_out_at       DateTime?     @db.Timestamp(6)
+  vinted_listing_id BigInt?
+  created_at        DateTime      @default(now()) @db.Timestamp(6)
+
+  @@index([user_id, sold_at])
+  @@index([item_id])
+  @@index([sale_group_id])
+}
+
+model finance_expenses {
+  id         BigInt         @id @default(autoincrement())
+  user_id    String
+  user       User           @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  spent_at   DateTime       @db.Timestamp(6)
+  category   String         @db.VarChar(30)
+  amount     Int
+  currency   String         @db.VarChar(3)
+  item_id    BigInt?
+  item       finance_items? @relation(fields: [item_id], references: [id], onDelete: SetNull)
+  note       String?        @db.VarChar(500)
+  created_at DateTime       @default(now()) @db.Timestamp(6)
+
+  @@index([user_id, spent_at])
+}
+
+model finance_settings {
+  user_id               String    @id
+  user                  User      @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  base_currency         String    @default("EUR") @db.VarChar(3)
+  time_zone             String    @default("Europe/Berlin") @db.VarChar(64)
+  fee_presets           Json?
+  monthly_goal          Int?
+  stale_days            Int       @default(60)
+  wardrobe_sync_enabled Boolean   @default(true)
+  last_wardrobe_sync_at DateTime? @db.Timestamp(6)
+  // Last fetched own listings, so pages can match them without calling Vinted.
+  wardrobe_snapshot     Json?
+  next_sku              Int       @default(1)
+  updated_at            DateTime  @default(now()) @updatedAt @db.Timestamp(6)
+}
+
+model finance_sync_dismissals {
+  user_id        String
+  user           User     @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  vinted_item_id BigInt
+  kind           String   @db.VarChar(20)
+  created_at     DateTime @default(now()) @db.Timestamp(6)
+
+  @@id([user_id, vinted_item_id, kind])
 }
 
 model free_proxies {
@@ -704,6 +878,9 @@ model price_watches {
   discord_webhook       String?               @db.Text
   webhook_active        Boolean               @default(false)
   telegram_active       Boolean               @default(false)
+  webhook_disabled_at   DateTime?             @db.Timestamp(6)
+  telegram_disabled_at  DateTime?             @db.Timestamp(6)
+  push_active           Boolean               @default(true)
   initial_price_minor   BigInt?
   armed_at              DateTime?             @db.Timestamp(6)
   stopped_reason        String?               @db.VarChar(50)
@@ -823,6 +1000,24 @@ model telegram_connections {
   updated_at DateTime @updatedAt @db.Timestamp(6)
 }
 
+// One browser push subscription per installed device. Endpoints are issued by
+// the browser's push service; the worker only sends to allowlisted hosts.
+model push_subscriptions {
+  id     Int    @id @default(autoincrement())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  endpoint     String    @unique @db.Text
+  p256dh       String    @db.VarChar(128)
+  auth         String    @db.VarChar(64)
+  device_label String?   @db.VarChar(100)
+  last_sent_at DateTime? @db.Timestamp(6)
+  created_at   DateTime  @default(now()) @db.Timestamp(6)
+  updated_at   DateTime  @updatedAt @db.Timestamp(6)
+
+  @@index([userId])
+}
+
 model telegram_connect_codes {
   id     Int    @id @default(autoincrement())
   code   String @unique @db.VarChar(32)
@@ -852,11 +1047,40 @@ model items {
   image_url          String?
   extra_images       String[]  @default([])
   found_at           DateTime? @default(now()) @db.Timestamp(6)
+  price_minor         BigInt?
+  currency            String?   @db.VarChar(3)
+  market_median_minor BigInt?
+  market_p25_minor    BigInt?
+  market_p75_minor    BigInt?
+  market_sample_size  Int?
+  market_confidence   String?   @db.VarChar(10)
+  market_deal         Boolean   @default(false)
+  market_comparables  Json?
+  risk_signals        String[]  @default([])
   monitors           monitors  @relation(fields: [monitor_id], references: [id], onDelete: Cascade)
 
   @@id([id, monitor_id])
   @@index([monitor_id, found_at])
   @@index([seller_id])
+}
+
+// Recent public asking prices, written and pruned by the worker.
+model market_listings {
+  region      String   @db.VarChar(5)
+  item_id     BigInt
+  seller_id   BigInt   @default(0)
+  title       String
+  brand       String   @default("")
+  size        String   @default("")
+  condition   String   @default("")
+  price_minor BigInt
+  url         String
+  image_url   String   @default("")
+  seen_at     DateTime @db.Timestamp(6)
+  categories  String   @default("")
+
+  @@id([region, item_id])
+  @@index([region, seen_at(sort: Desc)])
 }
 
 model seller_bans {

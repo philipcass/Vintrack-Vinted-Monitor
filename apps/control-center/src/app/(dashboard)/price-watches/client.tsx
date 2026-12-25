@@ -61,6 +61,7 @@ import {
     type PriceWatchStateTone,
 } from "@/lib/price-watch-state";
 import { getRegionLabel, REGIONS } from "@/lib/regions";
+import { DeadDestinationNotice } from "@/components/monitors/dead-destination-notice";
 import { cn } from "@/lib/utils";
 
 export type PriceWatchView = {
@@ -70,6 +71,10 @@ export type PriceWatchView = {
     discordWebhook: string;
     webhookActive: boolean;
     telegramActive: boolean;
+    /** Switched off by Vintrack because the target is gone. */
+    discordDead: boolean;
+    telegramDead: boolean;
+    pushActive: boolean;
     initialPriceMinor: string | null;
     armedAt: string | null;
     stoppedReason: string | null;
@@ -120,6 +125,7 @@ const emptySettings = (hasTelegramConnection: boolean): SettingsState => ({
     discordWebhook: "",
     webhookActive: false,
     telegramActive: hasTelegramConnection,
+    pushActive: true,
     pollIntervalSeconds: 120,
     proxyGroupId: null,
 });
@@ -198,6 +204,7 @@ function SettingsFields({
     value,
     onChange,
     hasTelegramConnection,
+    hasPushDevices,
     proxyGroups,
     region,
     idPrefix,
@@ -205,6 +212,7 @@ function SettingsFields({
     value: SettingsState;
     onChange: (value: SettingsState) => void;
     hasTelegramConnection: boolean;
+    hasPushDevices: boolean;
     proxyGroups: PriceWatchProxyGroup[];
     region: string | null;
     idPrefix: string;
@@ -378,6 +386,25 @@ function SettingsFields({
                     aria-label="Enable Telegram"
                 />
             </div>
+
+            <div className="flex items-center justify-between gap-4 rounded-xl border p-3.5">
+                <div>
+                    <Label>App push</Label>
+                    <p className="text-muted-foreground mt-1 text-xs">
+                        {hasPushDevices
+                            ? "Send the alert to your devices with push turned on."
+                            : "Turn on push in Dashboard settings (gear icon) first."}
+                    </p>
+                </div>
+                <Switch
+                    checked={hasPushDevices && value.pushActive}
+                    disabled={!value.notificationsEnabled || !hasPushDevices}
+                    onCheckedChange={(checked) =>
+                        onChange({ ...value, pushActive: checked })
+                    }
+                    aria-label="Enable app push"
+                />
+            </div>
         </div>
     );
 }
@@ -385,6 +412,7 @@ function SettingsFields({
 export function PriceWatchesClient({
     initialWatches,
     hasTelegramConnection,
+    hasPushDevices,
     activeCount,
     activeLimit,
     activeLimitSource,
@@ -393,6 +421,7 @@ export function PriceWatchesClient({
 }: {
     initialWatches: PriceWatchView[];
     hasTelegramConnection: boolean;
+    hasPushDevices: boolean;
     activeCount: number;
     activeLimit: number | null;
     activeLimitSource: string | null;
@@ -545,6 +574,7 @@ export function PriceWatchesClient({
             discordWebhook: watch.discordWebhook,
             webhookActive: watch.webhookActive,
             telegramActive: watch.telegramActive,
+            pushActive: watch.pushActive,
             pollIntervalSeconds: watch.pollIntervalSeconds,
             proxyGroupId: watch.proxyGroupId,
         });
@@ -766,6 +796,12 @@ export function PriceWatchesClient({
                                 )}
                             >
                                 <CardContent className="@container p-3">
+                                    <DeadDestinationNotice
+                                        discord={watch.discordDead}
+                                        telegram={watch.telegramDead}
+                                        onFix={() => openEdit(watch)}
+                                        className="mb-3 rounded-md border border-amber-500/25 bg-amber-500/[0.06] p-2.5"
+                                    />
                                     <div className="flex min-w-0 flex-col gap-3 @min-[16rem]:flex-row">
                                         <a
                                             href={watch.target.canonicalUrl}
@@ -965,6 +1001,7 @@ export function PriceWatchesClient({
                             value={settings}
                             onChange={setSettings}
                             hasTelegramConnection={hasTelegramConnection}
+                            hasPushDevices={hasPushDevices}
                             proxyGroups={proxyGroups}
                             region={createRegion}
                             idPrefix="create-price-watch"
@@ -995,6 +1032,7 @@ export function PriceWatchesClient({
                             value={editSettings}
                             onChange={setEditSettings}
                             hasTelegramConnection={hasTelegramConnection}
+                            hasPushDevices={hasPushDevices}
                             proxyGroups={proxyGroups}
                             region={editing.target.region}
                             idPrefix="edit-price-watch"

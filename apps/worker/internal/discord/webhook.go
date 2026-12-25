@@ -19,7 +19,17 @@ import (
 	"vintrack-worker/internal/publicurl"
 )
 
-var httpClient = httpclient.New(5 * time.Second)
+var httpClient = newWebhookClient()
+
+// A Discord webhook answers directly. A redirect would send the payload to a
+// host that was never validated as a webhook destination, so none is followed.
+func newWebhookClient() *http.Client {
+	client := httpclient.New(5 * time.Second)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return client
+}
 
 func SendWebhook(webhookURL string, item model.Item, monitorName string, proxySource string, style model.NotificationMessageStyle) error {
 	payload := buildItemWebhookPayload(item, monitorName, proxySource, style)
@@ -211,7 +221,9 @@ func SendPayloadAttempt(ctx context.Context, webhookURL string, payload interfac
 		return result
 	}
 	result.ReasonCode = "provider_rejected"
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound {
+	// 403 is not proof of a dead webhook: Discord also answers it when it blocks
+	// this server, and dead destinations get their channel switched off.
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusNotFound {
 		result.ReasonCode = "invalid_destination"
 	}
 	result.Detail = fmt.Sprintf("discord returned %d", resp.StatusCode)
@@ -285,6 +297,8 @@ func buildCompactFields(item model.Item) []map[string]interface{} {
 		{name: "Condition", value: item.Condition},
 		{name: "Region", value: item.Location},
 		{name: "Seller rating", value: item.Rating},
+		{name: "Market", value: model.MarketCompact(item)},
+		{name: "Risk hints", value: model.RiskSummary(item)},
 	}
 
 	fields := make([]map[string]interface{}, 0, len(values))
@@ -427,6 +441,16 @@ func buildFields(item model.Item) []map[string]interface{} {
 	if item.SellerLogin != "" {
 		fields = append(fields, map[string]interface{}{
 			"name": "Seller", "value": "@" + item.SellerLogin, "inline": true,
+		})
+	}
+	if summary := model.MarketSummary(item); summary != "" {
+		fields = append(fields, map[string]interface{}{
+			"name": "Market price", "value": summary, "inline": false,
+		})
+	}
+	if risks := model.RiskSummary(item); risks != "" {
+		fields = append(fields, map[string]interface{}{
+			"name": "⚠️ Risk hints", "value": risks + "\n*Heuristic hints, not a verdict on authenticity.*", "inline": false,
 		})
 	}
 	if !item.FoundAt.IsZero() {

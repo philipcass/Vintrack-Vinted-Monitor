@@ -8,20 +8,20 @@ export const FEATURE_KEYS = [
     "free_proxy_pool",
     "vinted_account",
     "your_listings",
+    "relist_listings",
     "liked_items",
     "chats",
     "offers",
     "auto_offers",
     "auto_messages",
     "checkout_links",
+    "finance",
+    "market_signals",
 ] as const;
 
 export type FeatureKey = (typeof FEATURE_KEYS)[number];
 export type FeatureAccessReason =
-    | "user_disabled"
-    | "disabled"
-    | "role_denied"
-    | "dependency_disabled";
+    "user_disabled" | "disabled" | "role_denied" | "dependency_disabled";
 
 export type FeaturePolicy = {
     feature: FeatureKey;
@@ -57,6 +57,26 @@ export const FEATURE_DEFINITIONS: readonly FeatureDefinition[] = [
             "Track price changes for individual Vinted items and send alerts when their price drops.",
         disabledEffect:
             "Hides Price Watch, blocks page and API access, stops new worker claims, and pauses affected active watches.",
+        group: "Tracking",
+        dependencies: [],
+    },
+    {
+        key: "finance",
+        label: "Finance",
+        description:
+            "Track purchases, inventory, sales and expenses, with profit reports and CSV export.",
+        disabledEffect:
+            "Hides Finance and blocks its pages, actions and exports. Recorded finance data is kept.",
+        group: "Tracking",
+        dependencies: [],
+    },
+    {
+        key: "market_signals",
+        label: "Market Prices & Deal Alerts",
+        description:
+            "Let members turn on market price comparisons, risk hints and deal alerts. It stays off until a member switches it on.",
+        disabledEffect:
+            "Hides market prices, risk hints and the deal rule, and stops their extra Vinted lookups. Monitors keep running and alert on every match. Member settings are kept.",
         group: "Tracking",
         dependencies: [],
     },
@@ -109,6 +129,16 @@ export const FEATURE_DEFINITIONS: readonly FeatureDefinition[] = [
             "Hides Your Listings and blocks listing API access without deleting cached listing data.",
         group: "Vinted account",
         dependencies: ["vinted_account"],
+    },
+    {
+        key: "relist_listings",
+        label: "Relist Listings",
+        description:
+            "Let members delete one of their own live listings and upload it again in one step, so it appears as new.",
+        disabledEffect:
+            "Hides the Relist action and blocks new relists and retries. Stored relist snapshots are kept.",
+        group: "Vinted account",
+        dependencies: ["your_listings"],
     },
     {
         key: "liked_items",
@@ -189,8 +219,15 @@ export function isFeatureKey(value: string): value is FeatureKey {
 export function defaultFeaturePolicy(feature: FeatureKey): FeaturePolicy {
     return {
         feature,
-        enabled: feature !== "free_proxy_pool",
-        roles: { free: true, premium: true, admin: true },
+        enabled:
+            feature !== "free_proxy_pool" &&
+            feature !== "relist_listings" &&
+            feature !== "market_signals",
+        // Market signals are opened role by role.
+        roles:
+            feature === "market_signals"
+                ? { free: false, premium: false, admin: false }
+                : { free: true, premium: true, admin: true },
         revision: 0,
         updatedAt: null,
     };

@@ -70,7 +70,11 @@ export default async function DashboardLayout({
     };
 
     return (
-        <AccountProvider checkoutEnabled={features.checkout_links.allowed}>
+        <AccountProvider
+            checkoutEnabled={features.checkout_links.allowed}
+            financeEnabled={features.finance.allowed}
+            marketSignalsAvailable={features.market_signals.allowed}
+        >
             <DashboardShell
                 user={user}
                 announcement={announcement}
