@@ -60,12 +60,14 @@ func (e *Engine) syncMarketRegions(ctx context.Context, monitors []model.Monitor
 			wanted[strings.ToLower(monitor.Region)] = true
 		}
 	}
+	// Make room before loading a region, not after.
+	e.market.index.Keep(wanted)
 	for region := range wanted {
 		if e.market.enabled(region) {
 			continue
 		}
 		loadCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		stored, err := e.db.LoadMarketListings(loadCtx, region, time.Now().Add(-market.ListingMaxAge), market.MaxListingsPerRegion)
+		stored, err := e.db.LoadMarketListings(loadCtx, region, time.Now().Add(-market.ListingMaxAge), market.Limit(len(wanted)))
 		cancel()
 		if err != nil {
 			log.Printf("[market:%s] load comparable listings: %v", region, err)
@@ -74,6 +76,7 @@ func (e *Engine) syncMarketRegions(ctx context.Context, monitors []model.Monitor
 		for index, row := range stored {
 			listings[index] = row.Listing
 			listings[index].Currency = model.RegionCurrency(region)
+			listings[index].Relevant = true // nothing else is stored
 		}
 		e.market.index.Add(region, listings)
 		log.Printf("[market:%s] enabled with %d stored comparable listings", region, len(listings))
@@ -111,6 +114,7 @@ func (e *Engine) addMarketListings(monitor model.Monitor, items []model.VintedIt
 	listings := make([]market.Listing, 0, len(items))
 	for _, item := range items {
 		if listing, ok := marketListing(item, domain, currency, categories, now); ok {
+			listing.Relevant = monitor.MarketSignalsEnabled
 			listings = append(listings, listing)
 		}
 	}
@@ -121,6 +125,9 @@ func (e *Engine) addMarketListings(monitor model.Monitor, items []model.VintedIt
 	e.market.mu.Lock()
 	defer e.market.mu.Unlock()
 	for _, listing := range changed {
+		if !listing.Relevant {
+			continue
+		}
 		if len(e.market.pending) >= maxPendingMarketListings {
 			return
 		}
@@ -235,6 +242,9 @@ func (e *Engine) applyMarketPrice(item *model.Item, monitor model.Monitor, vinte
 	item.Currency = currency
 	if e == nil || e.market == nil {
 		return
+	}
+	if e.market.index.MassOffer(monitor.Region, listing) {
+		item.RiskSignals = append(item.RiskSignals, model.RiskSignalMassOffer)
 	}
 	estimate := e.market.index.Estimate(monitor.Region, listing, now)
 	if estimate == nil {

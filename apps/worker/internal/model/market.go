@@ -16,6 +16,7 @@ const (
 	RiskSignalImplausiblePrice  = "implausible_price"
 	RiskSignalFraudProne        = "fraud_prone_low_price"
 	RiskSignalDisguisedBrand    = "disguised_brand"
+	RiskSignalMassOffer         = "mass_offer"
 )
 
 var riskSignalLabels = map[string]string{
@@ -25,6 +26,7 @@ var riskSignalLabels = map[string]string{
 	RiskSignalImplausiblePrice:  "Price is too low for a genuine item of this brand",
 	RiskSignalFraudProne:        "Low price for a product that is often faked or used for scams",
 	RiskSignalDisguisedBrand:    "Title breaks up the brand name, which is common for copies",
+	RiskSignalMassOffer:         "Many accounts keep posting this title, which is common for copies",
 }
 
 // RiskSignalLabel returns the member-facing explanation of a signal code.
@@ -56,7 +58,8 @@ func FormatMinor(value int64, currency string) string {
 	return fmt.Sprintf("%d.%02d %s", value/100, value%100, strings.ToUpper(strings.TrimSpace(currency)))
 }
 
-// MarketReliable reports whether the estimate compares the same product. Only
+// MarketReliable reports whether the estimate compares the same product, or
+// many plain items of one brand and kind. Only
 // then does a percentage mean anything.
 func MarketReliable(item Item) bool {
 	return item.MarketEstimate != nil && item.MarketEstimate.Confidence == market.ConfidenceHigh
@@ -98,7 +101,7 @@ func MarketSummary(item Item) string {
 		return fmt.Sprintf("%s (%d compared, not the exact product)", headline, item.SampleSize)
 	}
 	return fmt.Sprintf(
-		"%s · same product usually asks %s–%s, median %s (%d compared)",
+		"%s · comparable listings usually ask %s–%s, median %s (%d compared)",
 		headline,
 		FormatMinor(item.P25Minor, item.Currency),
 		FormatMinor(item.P75Minor, item.Currency),

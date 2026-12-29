@@ -59,10 +59,34 @@ func TestHardComparisons(t *testing.T) {
 		{"spare battery", iphones, stock{"Akku für iPhone 14", "Apple", "", 15, 1}, 5, false},
 		{"locked phone", iphones, stock{"iPhone 14 iCloud gesperrt", "Apple", "", 60, 1}, none, false},
 		{"other storage", iphones, stock{"iPhone 14 512GB", "Apple", "", 200, 1}, none, false},
+		{"broken camera", iphones, stock{"iPhone 14 128GB caméra avant ne fonctionne pas", "Apple", "", 180, 1}, none, false},
+		{"offer that must not be bought", iphones, stock{"iPhone 14 128GB ne pas acheter", "Apple", "", 60, 1}, none, false},
+		{"wanted in a sentence", iphones, stock{"Ich möchte ein iPhone 14 128GB kaufen", "Apple", "", 100, 1}, none, false},
+		{"for sale in a sentence", iphones, stock{"Ich möchte mein iPhone 14 128GB verkaufen", "Apple", "", 180, 1}, 250, true},
 		{"wanted ad", iphones, stock{"Suche iPhone 14", "Apple", "", 100, 1}, none, false},
 
 		{"same console", console, stock{"Playstation 5", "Sony", "", 260, 1}, 355, true},
 		{"console with games", console, stock{"PS5 Konsole mit 2 Spielen", "PlayStation", "", 260, 1}, 355, true},
+		{"console plus game and controller", console, stock{"PS5 + GTA 6 + manette DualSense", "PlayStation", "", 260, 1}, 355, true},
+		{"console bundle", console, stock{"Pack PS5 avec 2 manettes", "PlayStation", "", 260, 1}, 355, true},
+		{"console with its box", console, stock{"PS5 mit Rechnung und Laufwerk OVP", "PlayStation", "", 260, 1}, 355, true},
+		{"storage and part code are no model", console, stock{"Sony PS5 825 GB CFI-1016A", "PlayStation", "", 260, 1}, 355, true},
+		{"short for PlayStation", console, stock{"Play5", "PlayStation", "", 260, 1}, 355, true},
+		{"drive for the console", console, stock{"Lecteur de disque pour PlayStation 5", "PlayStation", "", 100, 1}, none, false},
+		{"back glass", iphones, stock{"Vitre arrière iPhone 14 blanc", "Apple iPhone 14", "", 15, 1}, 5, false},
+		{"case in an unknown language", iphones, stock{"iPhone 14 maskica", "Apple", "", 8, 1}, none, false},
+		{"phone with a screen protector", iphones, stock{"iPhone 14 128GB avec verre trempé", "Apple", "", 180, 1}, 250, true},
+		{"phone named by letters", iphones, stock{"iPhone XS", "Apple iPhone 14", "", 50, 1}, none, false},
+		{"unusual words at a console's price", console, stock{"PS5 Barzahlung Abholung", "PlayStation", "", 260, 1}, 355, true},
+		{"unusual words at a game's price", console, stock{"PS5 Astro Bot", "PlayStation", "", 40, 1}, none, false},
+		{"handheld for the console", console, stock{"PlayStation Portal Remote Player für PS5", "Sony", "", 260, 1}, none, false},
+		{"only the console's box", console, stock{"Boîte vide PS5", "PlayStation", "", 10, 1}, none, false},
+		{"other Xbox of one series", []stock{{"Xbox Series X", "Xbox", "", 380, 14}}, stock{"Xbox Series S", "Xbox", "", 180, 1}, none, false},
+		{"digital in another language", []stock{{"PS5 Digital Edition", "Sony", "", 350, 14}}, stock{"PS5 Édition Digitale", "Sony", "", 260, 1}, 350, true},
+		{"phone in its box", iphones, stock{"iPhone 14 128GB + OVP", "Apple", "", 180, 1}, 250, true},
+		{"box only", iphones, stock{"iPhone 14 128GB box only", "Apple", "", 10, 1}, none, false},
+		{"plus is a model of its own", []stock{{"Samsung Galaxy S20", "Samsung", "", 150, 14}}, stock{"Samsung Galaxy S20 Plus", "Samsung", "", 100, 1}, none, false},
+		{"miniature", []stock{{"Porsche 911 miniature Solido", "Solido", "", 40, 14}}, stock{"Miniature Solido Porsche 911", "Solido", "", 28, 1}, 40, true},
 		{"controller", console, stock{"PS5 Controller", "PlayStation", "", 40, 1}, none, false},
 		{"game", console, stock{"PS5 FIFA 23", "PlayStation", "", 20, 1}, none, false},
 
@@ -123,6 +147,35 @@ func TestHardComparisons(t *testing.T) {
 	}
 }
 
+// TestManyComparablesMayDisagreeMore holds a popular sneaker whose sellers ask
+// very different prices. A bargain only counts when enough of them do.
+func TestManyComparablesMayDisagreeMore(t *testing.T) {
+	shoe := func(euros int64, count int) stock { return stock{"New Balance 530", "New Balance", "40", euros, count} }
+	estimate := func(stocks ...stock) *Estimate {
+		return indexOf(stocks...).Estimate("de", Listing{
+			ID: 1, SellerID: 1, Title: "Basket New Balance 530 taille 40", Brand: "New Balance", Size: "40", Condition: "Sehr gut",
+			PriceMinor: 2500, Currency: "EUR", SeenAt: time.Now(),
+		}, time.Now())
+	}
+	for _, tc := range []struct {
+		name   string
+		stocks []stock
+		deal   bool
+	}{
+		{"many offers", []stock{shoe(34, 14), shoe(46, 12), shoe(63, 14)}, true},
+		{"few offers", []stock{shoe(34, 7), shoe(46, 6), shoe(63, 7)}, false},
+		{"many offers without a common price", []stock{shoe(34, 14), shoe(46, 12), shoe(75, 14)}, false},
+	} {
+		got := estimate(tc.stocks...)
+		if got == nil {
+			t.Fatalf("%s: no estimate", tc.name)
+		}
+		if deal := IsDeal(2500, "EUR", got); deal != tc.deal {
+			t.Errorf("%s: deal = %v with %+v, want %v", tc.name, deal, got, tc.deal)
+		}
+	}
+}
+
 func TestShoesAreComparedByTheirModel(t *testing.T) {
 	shoe := func(title string) features { return extractFeatures(Listing{Title: title, Brand: "Asics", Size: "42"}) }
 	weight := func(string) float64 { return 1 }
@@ -140,6 +193,33 @@ func TestShoesAreComparedByTheirModel(t *testing.T) {
 	trainers, unnamed := shoe("Asics Baskets Gel"), shoe("Asics Gel")
 	if trainers.comparable(&unnamed) {
 		t.Error("an unnamed item was compared with trainers")
+	}
+}
+
+func TestShoeTitlesMayAddColorsAndPraise(t *testing.T) {
+	plain := stock{"Asics Gel Kayano 14", "Asics", "42", 60, 14}
+	for _, tc := range []struct {
+		name   string
+		stocks []stock
+		title  string
+		median int64 // 0 when nothing may be compared with high confidence
+	}{
+		{"colors and praise", []stock{plain}, "Asics Gel-Kayano 14 argentées / violet (plum) – superbe paire peu portée", 60},
+		{"another model with the same number", []stock{plain}, "Asics Gel Trabuco 14 argentées", 0},
+		{"laces for the shoe", []stock{plain}, "Lacets Asics Gel Kayano 14", 0},
+		{"limited edition", []stock{plain}, "Asics Gel Kayano 14 JJJJound", 0},
+		{"a color with enough offers has its own price", []stock{plain, {"Asics Gel Kayano 14 White Graphite Grey", "Asics", "42", 90, 16}},
+			"Asics Gel-Kayano 14 White Graphite Grey", 90},
+		{"a color with few offers has not", []stock{plain, {"Asics Gel Kayano 14 Jasper Metropolis", "Asics", "42", 90, 6}},
+			"Asics Gel-Kayano 14 Jasper Metropolis", 60},
+	} {
+		estimate := indexOf(tc.stocks...).Estimate("de", Listing{
+			ID: 1, SellerID: 1, Title: tc.title, Brand: "Asics", Size: "42", Condition: "Sehr gut", PriceMinor: 3000, Currency: "EUR", SeenAt: time.Now(),
+		}, time.Now())
+		reliable := estimate != nil && estimate.Confidence == ConfidenceHigh
+		if tc.median == 0 && reliable || tc.median > 0 && (!reliable || estimate.MedianMinor < tc.median*90 || estimate.MedianMinor > tc.median*115) {
+			t.Errorf("%s: estimate = %+v, want a median near %d EUR", tc.name, estimate, tc.median)
+		}
 	}
 }
 

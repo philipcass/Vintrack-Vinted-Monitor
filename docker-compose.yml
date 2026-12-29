@@ -121,7 +121,7 @@ services:
       - AUTH_URL=${AUTH_URL:-http://localhost:3000}
       - SEO_INDEXING_ENABLED=${SEO_INDEXING_ENABLED:-false}
       - VINTED_SERVICE_URL=http://vinted-service:4000
-      - BROWSER_EXTENSION_LATEST_VERSION=${BROWSER_EXTENSION_LATEST_VERSION:-0.4.6}
+      - BROWSER_EXTENSION_LATEST_VERSION=${BROWSER_EXTENSION_LATEST_VERSION:-0.4.7}
       - BROWSER_EXTENSION_MIN_VERSION=${BROWSER_EXTENSION_MIN_VERSION:-0.2.1}
       - BROWSER_EXTENSION_FIREFOX_URL=${BROWSER_EXTENSION_FIREFOX_URL:-https://addons.mozilla.org/firefox/addon/vintrack-browser-sync/}
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
@@ -224,7 +224,7 @@ services:
       # A soft memory limit lets Go collect earlier instead of being OOM killed.
       # A kill here discards every in-flight alert that has not reached the
       # outbox yet, so staying alive matters more than peak throughput.
-      - GOMEMLIMIT=${WORKER_GOMEMLIMIT:-340MiB}
+      - GOMEMLIMIT=${WORKER_GOMEMLIMIT:-680MiB}
       - GOGC=${WORKER_GOGC:-80}
       - DB_MAX_OPEN_CONNS=${WORKER_DB_MAX_OPEN_CONNS:-20}
       - ALERT_DB_POOL_SIZE=${ALERT_DB_POOL_SIZE:-6}
@@ -284,7 +284,7 @@ services:
         condition: service_healthy
       control-center-migrate:
         condition: service_completed_successfully
-    mem_limit: ${WORKER_MEM_LIMIT:-384m}
+    mem_limit: ${WORKER_MEM_LIMIT:-768m}
     logging: *default-logging
     restart: unless-stopped
 

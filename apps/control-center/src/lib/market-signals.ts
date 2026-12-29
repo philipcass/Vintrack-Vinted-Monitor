@@ -33,6 +33,8 @@ const RISK_SIGNAL_LABELS: Record<string, string> = {
         "Low price for a product that is often faked or used for scams",
     disguised_brand:
         "Title breaks up the brand name, which is common for copies",
+    mass_offer:
+        "Many accounts keep posting this title, which is common for copies",
 };
 
 export const RISK_DISCLAIMER =
@@ -98,7 +100,7 @@ export function marketComparison(
             isDeal: false,
             isReliable,
             label: `Similar: ${range}`,
-            detail: `Not enough listings of exactly this product. ${samples} similar items mostly ask ${range}. ${note}`,
+            detail: `Not enough closely matching listings. ${samples} similar items mostly ask ${range}. ${note}`,
             comparables,
         };
     }
@@ -113,7 +115,7 @@ export function marketComparison(
         isDeal: item.market_deal === true && !item.risk_signals?.length,
         isReliable,
         label,
-        detail: `The same product mostly asks ${range}, median ${formatMinor(median, item.currency)}. Based on ${samples} listings. ${note}`,
+        detail: `Comparable listings mostly ask ${range}, median ${formatMinor(median, item.currency)}. Based on ${samples} listings. ${note}`,
         comparables,
     };
 }

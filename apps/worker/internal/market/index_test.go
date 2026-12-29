@@ -89,6 +89,25 @@ func TestEstimateConvertsConditions(t *testing.T) {
 	}
 }
 
+func TestConditionMattersLessForElectronics(t *testing.T) {
+	index, now := NewIndex(), time.Now()
+	var consoles []Listing
+	for id := int64(100); id < 114; id++ {
+		consoles = append(consoles, offer(id, "PS5 Slim Konsole", 60000))
+	}
+	index.Add("de", consoles)
+	// 650 EUR for a new console is close to the usual price, not a deal.
+	unworn, good := offer(1, "PS5 Slim", 65000), offer(2, "PS5 Slim", 50000)
+	unworn.Condition, good.Condition = "Neu, mit Etikett", "Gut"
+	fresh, used := index.Estimate("de", unworn, now), index.Estimate("de", good, now)
+	if fresh == nil || used == nil || fresh.MedianMinor != 69000 || used.MedianMinor != 50500 {
+		t.Fatalf("new = %+v, good = %+v", fresh, used)
+	}
+	if IsDeal(unworn.PriceMinor, "EUR", fresh) {
+		t.Fatal("a new console near the usual price was called a deal")
+	}
+}
+
 func TestEstimateStaysSilentWithoutAgreement(t *testing.T) {
 	index, now := NewIndex(), time.Now()
 	index.Add("de", offers(100, "Nike Jacke", 500, 1000, 2000, 4000, 8000, 16000, 32000, 64000))
@@ -154,6 +173,141 @@ func TestAddReportsChangesAndStaysBounded(t *testing.T) {
 	}
 	if got := region.documents["nike"]; got != MaxListingsPerRegion {
 		t.Fatalf("word count = %d after eviction", got)
+	}
+}
+
+func TestEstimateIgnoresFewBaitOffers(t *testing.T) {
+	now := time.Now()
+	prices := func(bait int) []int64 {
+		var all []int64
+		for number := range 40 {
+			if number < bait {
+				all = append(all, 30000)
+			} else {
+				all = append(all, 120000+int64(number)*500)
+			}
+		}
+		return all
+	}
+	index := NewIndex()
+	index.Add("de", offers(100, "Sony PS5 Pro", prices(12)...))
+	estimate := index.Estimate("de", offer(1, "PS5 Pro", 100000), now)
+	if estimate == nil || estimate.Confidence != ConfidenceHigh || estimate.SampleSize != 28 || estimate.MedianMinor < 120000 {
+		t.Fatalf("bait offers hid the price: %+v", estimate)
+	}
+	// Two prices for one title are no price level.
+	index = NewIndex()
+	index.Add("de", offers(100, "Sony PS5 Pro", prices(18)...))
+	if estimate := index.Estimate("de", offer(1, "PS5 Pro", 100000), now); estimate != nil {
+		t.Fatalf("estimate from two price levels = %+v", estimate)
+	}
+}
+
+// clothing builds an index with several brands, so the region can tell words
+// that describe from words that name a product.
+func clothing(detroit, plainPrice int64) *Index {
+	var all []Listing
+	id := int64(100)
+	add := func(title, brand string, price int64) {
+		id++
+		all = append(all, Listing{ID: id, SellerID: id, Title: title, Brand: brand, Condition: "Sehr gut", PriceMinor: price, Currency: "EUR", SeenAt: time.Now()})
+	}
+	for _, brand := range []string{"Zara", "Puma", "Nike", "Lacoste", "Levis", "Wrangler", "Hollister"} {
+		for range 5 {
+			add(brand+" chemise carreaux", brand, 1000)
+		}
+	}
+	for number := range int64(40) {
+		add([]string{"Veste Carhartt", "Carhartt Jacke carreaux"}[number%2], "Carhartt", plainPrice+number*20)
+		add("Carhartt Detroit Jacket", "Carhartt", detroit+number*20)
+	}
+	for range 100 {
+		add("Mug", "Ikea", 300)
+	}
+	index := NewIndex()
+	index.Add("de", all)
+	return index
+}
+
+func TestPlainClothingHasAUsualPrice(t *testing.T) {
+	index, now := clothing(10000, 4000), time.Now()
+	jacket := func(title string, price int64) Listing {
+		return Listing{ID: 1, SellerID: 1, Title: title, Brand: "Carhartt", Condition: "Sehr gut", PriceMinor: price, Currency: "EUR", SeenAt: now}
+	}
+	for _, tc := range []struct {
+		title    string
+		low      int64
+		high     int64
+		reliable bool
+	}{
+		{"Carhartt jacket", 4000, 5000, true},
+		{"Carhartt jacket carreaux", 4000, 5000, true},           // many brands use the word
+		{"Carhartt Detroit jacket carreaux", 10000, 11000, true}, // one brand uses the name
+		{"Carhartt Detroit jacket #C56", 10000, 11000, true},     // a stock number
+	} {
+		item := jacket(tc.title, tc.low*7/10)
+		estimate := index.Estimate("de", item, now)
+		if estimate == nil || estimate.MedianMinor < tc.low || estimate.MedianMinor > tc.high || (estimate.Confidence == ConfidenceHigh) != tc.reliable {
+			t.Fatalf("%q: %+v, want a median of %d to %d", tc.title, estimate, tc.low, tc.high)
+		}
+		if !IsDeal(item.PriceMinor, "EUR", estimate) {
+			t.Errorf("%q at %d is a deal", tc.title, item.PriceMinor)
+		}
+	}
+	// A name nobody else uses may be anything, so it gets no verdict.
+	if estimate := index.Estimate("de", jacket("Carhartt Santa Fe jacket", 2800), now); estimate != nil && estimate.Confidence == ConfidenceHigh {
+		t.Fatalf("an unknown product got a reliable price: %+v", estimate)
+	}
+}
+
+func TestRelevantListingsOutliveOthers(t *testing.T) {
+	index := NewIndex()
+	relevant := offer(1, "Carhartt Detroit", 9000)
+	relevant.Relevant, relevant.SeenAt = true, time.Now().Add(-48*time.Hour)
+	seenByAnother := offer(2, "Carhartt Detroit", 9000)
+	seenByAnother.SeenAt = relevant.SeenAt
+	index.Add("de", []Listing{relevant, seenByAnother})
+	seenByAnother.Relevant = true
+	if changed := index.Add("de", []Listing{seenByAnother}); len(changed) != 1 || !changed[0].Relevant {
+		t.Fatalf("a listing that became relevant must be reported once: %+v", changed)
+	}
+	seenByAnother.Relevant = false
+	if changed := index.Add("de", []Listing{seenByAnother}); len(changed) != 0 {
+		t.Fatalf("a relevant listing stays relevant: %+v", changed)
+	}
+	batch := make([]Listing, 0, MaxListingsPerRegion*11/10)
+	for id := int64(10); len(batch) < cap(batch); id++ {
+		batch = append(batch, offer(id, "Nike Dunk", 5000))
+	}
+	index.Add("de", batch)
+	region := index.region("de", false)
+	if index.Len("de") != MaxListingsPerRegion || region.entries[1] == nil || region.entries[2] == nil {
+		t.Fatal("listings of other searches pushed out the relevant ones")
+	}
+}
+
+func TestRegionsShareTheMemory(t *testing.T) {
+	if Limit(0) != MaxListingsPerRegion || Limit(1) != MaxListingsPerRegion || Limit(16)*16 > MaxListings {
+		t.Fatalf("limits = %d, %d, %d", Limit(0), Limit(1), Limit(16))
+	}
+	index := NewIndex()
+	index.Add("de", offers(1, "Nike Dunk", 5000))
+	index.Add("fr", offers(1, "Nike Dunk", 5000))
+	wanted := map[string]bool{"de": true}
+	for number := range 99 {
+		wanted[string(rune('A'+number))] = true
+	}
+	index.Keep(wanted)
+	if index.Len("de") != 1 || index.Len("fr") != 0 {
+		t.Fatalf("de = %d, fr = %d, want only the wanted region", index.Len("de"), index.Len("fr"))
+	}
+	batch := make([]Listing, 0, 3000)
+	for id := int64(1); id <= 3000; id++ {
+		batch = append(batch, offer(id, "Nike Dunk", 5000))
+	}
+	index.Add("de", batch)
+	if got := index.Len("de"); got != Limit(100) {
+		t.Fatalf("listings = %d, want the share of one region in a hundred, %d", got, Limit(100))
 	}
 }
 
